@@ -39,8 +39,8 @@ const (
 	TierLong   = note.TierLong
 )
 
-// DefaultMaxSingleFileBytes is the rendered-note cap. A larger note is
-// refused on write and skipped on load so a junk concept cannot enter RSS.
+// DefaultMaxSingleFileBytes is the rendered-note cap. Writes that would make a
+// note larger are refused. Notes already larger on disk are still loaded.
 const DefaultMaxSingleFileBytes int64 = 4 << 20
 
 // ErrNoteTooLarge is returned when a rendered note would exceed the store cap.
@@ -57,8 +57,9 @@ type Store struct {
 	nextID             int64
 	// MaxSingleFileBytes limits one rendered note. Zero uses DefaultMaxSingleFileBytes.
 	MaxSingleFileBytes int64
-	// SkippedNotes are vault files left unloaded because they exceed the cap.
-	SkippedNotes []string
+	// OversizedNotes are vault files found over DefaultMaxSingleFileBytes at
+	// load. They are loaded and kept as they are, but never rewritten.
+	OversizedNotes []string
 	// maintenance owns turn cadence for this process-wide memory store. It is
 	// initialized lazily so the Store zero value remains useful in tests.
 	maintenanceOnce sync.Once
@@ -196,6 +197,7 @@ func (s *Store) saveWithOptionsResultLocked(content, category string, tier Tier,
 		if strings.EqualFold(strings.TrimSpace(e.Content), normalized) &&
 			strings.EqualFold(e.Category, category) {
 			// 已存在：更新访问时间和标签，但不重复写入
+			prev := *e
 			e.AccessedAt = time.Now()
 			if len(opts.Tags) > 0 {
 				e.Tags = mergeTags(e.Tags, opts.Tags)
@@ -249,6 +251,10 @@ func (s *Store) saveWithOptionsResultLocked(content, category string, tier Tier,
 			}
 			e.Links = normalizeMemoryLinks(append(e.Links, extractWikiLinks(e.Content)...))
 			e.Aliases = dedupSlice(e.Aliases)
+			if err := s.checkNoteGrowthLocked(e, &prev); err != nil {
+				*e = prev
+				return SaveResult{}, err
+			}
 			return SaveResult{
 				ID:              e.ID,
 				Path:            e.Path,
@@ -290,6 +296,12 @@ func (s *Store) saveWithOptionsResultLocked(content, category string, tier Tier,
 	}
 	entry.BlockID = blockIDForEntry(entry.ID)
 	entry.Links = entryLinks
+	normalizeEntryForNote(entry)
+	// Check before the entry enters memory: a refused note left in s.entries
+	// would make every later persist fail until restart.
+	if err := s.checkNoteSize(entry); err != nil {
+		return SaveResult{}, err
+	}
 	s.entries[entry.ID] = entry
 	return SaveResult{
 		ID:      entry.ID,
@@ -368,6 +380,10 @@ func (s *Store) SaveShortTermTTL(content, category string, ttl time.Duration) er
 	}
 	entry.BlockID = blockIDForEntry(entry.ID)
 	entry.Links = normalizeLinks(extractWikiLinks(content))
+	normalizeEntryForNote(entry)
+	if err := s.checkNoteSize(entry); err != nil {
+		return err
+	}
 	s.entries[entry.ID] = entry
 	return s.persist()
 }
