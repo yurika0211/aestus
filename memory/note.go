@@ -373,7 +373,7 @@ func parseMemoryNote(path, root string) (*Entry, bool, error) {
 	if content == "" && !hasMarkdownSection(body, "Memory") {
 		content = strings.TrimSpace(bodyWithoutTitle(body))
 	}
-	if rest := bodyAfterFirstMemory(body, fm.BlockID); rest != "" {
+	if rest := bodyAfterFirstMemory(body, fm.BlockID, fm.Links, fm.SummaryOf); rest != "" {
 		content = strings.TrimSpace(content + "\n\n" + rest)
 	}
 	content = strings.TrimSpace(stripOwnBlockID(content, fm.BlockID))
@@ -446,7 +446,8 @@ func parseTier(raw string) Tier {
 	}
 }
 
-func bodyAfterFirstMemory(body, ownBlockID string) string {
+func bodyAfterFirstMemory(body, ownBlockID string, generatedLinks, generatedSources []string) string {
+	generated := generatedLinkLines(generatedLinks, generatedSources)
 	lines := strings.Split(body, "\n")
 	start := -1
 	for i, line := range lines {
@@ -470,17 +471,53 @@ func bodyAfterFirstMemory(body, ownBlockID string) string {
 			end++
 		}
 		heading := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(lines[i]), "## "))
-		sectionBody := strings.TrimSpace(strings.Join(lines[i+1:end], "\n"))
-		// Links are rendered from frontmatter on every save. Keeping the
-		// generated section in Entry.Content would make the next render feed it
-		// back into the note and grow the file on every reload.
+		// Links are rendered from frontmatter on every save. Keeping those
+		// generated lines in Entry.Content would make the next render feed them
+		// back into the note and grow the file on every reload. Only the exact
+		// lines render produces are dropped; a user's own "## Links" section
+		// and links added by hand stay.
+		sectionLines := lines[i+1 : end]
+		isLinks := strings.EqualFold(heading, "Links")
+		if isLinks {
+			sectionLines = withoutGeneratedLinkLines(sectionLines, generated, ownBlockID)
+		}
+		sectionBody := strings.TrimSpace(strings.Join(sectionLines, "\n"))
 		sectionBodyWithoutOwnBlock := strings.TrimSpace(stripOwnBlockID(sectionBody, ownBlockID))
-		if !strings.EqualFold(heading, "Links") && !(strings.EqualFold(heading, "Memory") && sectionBodyWithoutOwnBlock == "") {
-			sections = append(sections, strings.TrimSpace(strings.Join(lines[i:end], "\n")))
+		emptyGenerated := sectionBodyWithoutOwnBlock == "" && (isLinks || strings.EqualFold(heading, "Memory"))
+		if !emptyGenerated {
+			sections = append(sections, strings.TrimSpace(lines[i]+"\n"+sectionBody))
 		}
 		i = end
 	}
 	return strings.TrimSpace(strings.Join(sections, "\n\n"))
+}
+
+// generatedLinkLines returns the exact lines renderMemoryNote writes under
+// "## Links" for the given frontmatter values.
+func generatedLinkLines(links, sources []string) map[string]bool {
+	lines := make(map[string]bool, len(links)+len(sources))
+	for _, link := range links {
+		lines["- [["+link+"]]"] = true
+	}
+	for _, id := range sources {
+		lines["- Summary source: `"+strings.TrimSpace(id)+"`"] = true
+	}
+	return lines
+}
+
+// withoutGeneratedLinkLines drops generated link lines and the note's own
+// block id markers, keeping everything else in the section.
+func withoutGeneratedLinkLines(lines []string, generated map[string]bool, ownBlockID string) []string {
+	ownBlockID = strings.TrimSpace(ownBlockID)
+	kept := make([]string, 0, len(lines))
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if generated[trimmed] || (ownBlockID != "" && trimmed == "^"+ownBlockID) {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return kept
 }
 
 func stripOwnBlockID(content, blockID string) string {
