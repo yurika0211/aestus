@@ -370,10 +370,10 @@ func parseMemoryNote(path, root string) (*Entry, bool, error) {
 	// a block that is not in that first section. Only the note's own trailing
 	// block id is removed; other ^id markers are locators.
 	content := extractMarkdownSection(body, "Memory")
-	if content == "" {
+	if content == "" && !hasMarkdownSection(body, "Memory") {
 		content = strings.TrimSpace(bodyWithoutTitle(body))
 	}
-	if rest := bodyAfterFirstMemory(body); rest != "" {
+	if rest := bodyAfterFirstMemory(body, fm.BlockID, fm.Links, fm.SummaryOf); rest != "" {
 		content = strings.TrimSpace(content + "\n\n" + rest)
 	}
 	content = strings.TrimSpace(stripOwnBlockID(content, fm.BlockID))
@@ -423,6 +423,16 @@ func extractMarkdownSection(body, heading string) string {
 	return notemd.Section(body, heading)
 }
 
+func hasMarkdownSection(body, heading string) bool {
+	target := "## " + strings.TrimSpace(heading)
+	for _, line := range strings.Split(body, "\n") {
+		if strings.TrimSpace(line) == target {
+			return true
+		}
+	}
+	return false
+}
+
 func parseTier(raw string) Tier {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "short", "0":
@@ -436,7 +446,8 @@ func parseTier(raw string) Tier {
 	}
 }
 
-func bodyAfterFirstMemory(body string) string {
+func bodyAfterFirstMemory(body, ownBlockID string, generatedLinks, generatedSources []string) string {
+	generated := generatedLinkLines(generatedLinks, generatedSources)
 	lines := strings.Split(body, "\n")
 	start := -1
 	for i, line := range lines {
@@ -448,12 +459,65 @@ func bodyAfterFirstMemory(body string) string {
 	if start < 0 {
 		return ""
 	}
-	for i := start; i < len(lines); i++ {
-		if strings.HasPrefix(strings.TrimSpace(lines[i]), "## ") {
-			return strings.TrimSpace(strings.Join(lines[i:], "\n"))
+
+	var sections []string
+	for i := start; i < len(lines); {
+		if !strings.HasPrefix(strings.TrimSpace(lines[i]), "## ") {
+			i++
+			continue
 		}
+		end := i + 1
+		for end < len(lines) && !strings.HasPrefix(strings.TrimSpace(lines[end]), "## ") {
+			end++
+		}
+		heading := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(lines[i]), "## "))
+		// Links are rendered from frontmatter on every save. Keeping those
+		// generated lines in Entry.Content would make the next render feed them
+		// back into the note and grow the file on every reload. Only the exact
+		// lines render produces are dropped; a user's own "## Links" section
+		// and links added by hand stay.
+		sectionLines := lines[i+1 : end]
+		isLinks := strings.EqualFold(heading, "Links")
+		if isLinks {
+			sectionLines = withoutGeneratedLinkLines(sectionLines, generated, ownBlockID)
+		}
+		sectionBody := strings.TrimSpace(strings.Join(sectionLines, "\n"))
+		sectionBodyWithoutOwnBlock := strings.TrimSpace(stripOwnBlockID(sectionBody, ownBlockID))
+		emptyGenerated := sectionBodyWithoutOwnBlock == "" && (isLinks || strings.EqualFold(heading, "Memory"))
+		if !emptyGenerated {
+			sections = append(sections, strings.TrimSpace(lines[i]+"\n"+sectionBody))
+		}
+		i = end
 	}
-	return ""
+	return strings.TrimSpace(strings.Join(sections, "\n\n"))
+}
+
+// generatedLinkLines returns the exact lines renderMemoryNote writes under
+// "## Links" for the given frontmatter values.
+func generatedLinkLines(links, sources []string) map[string]bool {
+	lines := make(map[string]bool, len(links)+len(sources))
+	for _, link := range links {
+		lines["- [["+link+"]]"] = true
+	}
+	for _, id := range sources {
+		lines["- Summary source: `"+strings.TrimSpace(id)+"`"] = true
+	}
+	return lines
+}
+
+// withoutGeneratedLinkLines drops generated link lines and the note's own
+// block id markers, keeping everything else in the section.
+func withoutGeneratedLinkLines(lines []string, generated map[string]bool, ownBlockID string) []string {
+	ownBlockID = strings.TrimSpace(ownBlockID)
+	kept := make([]string, 0, len(lines))
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if generated[trimmed] || (ownBlockID != "" && trimmed == "^"+ownBlockID) {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return kept
 }
 
 func stripOwnBlockID(content, blockID string) string {
