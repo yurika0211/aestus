@@ -9,6 +9,11 @@ import (
 
 const MaxDurableMemoryContentRunes = 4000
 
+// orphanConceptStubMaxRunes bounds how long a concept note's whole body may be
+// and still count as a bare-name stub. A real concept note carries an
+// explanatory body; a stub's content is only its own short title.
+const orphanConceptStubMaxRunes = 60
+
 // HygieneOptions configures deterministic memory hygiene scans.
 type HygieneOptions struct {
 	IncludeInactive bool
@@ -269,6 +274,9 @@ func (s *Store) hygieneIssuesLocked(opts HygieneOptions, now time.Time) []Hygien
 		if len([]rune(content)) > MaxDurableMemoryContentRunes && e.Tier != TierLong {
 			issues = appendHygieneIssue(issues, seenIssue, e, "low", "oversized", "quarantine", 0.40, content)
 		}
+		if s.conceptOrphanStubLocked(e) {
+			issues = appendHygieneIssue(issues, seenIssue, e, "low", "orphan_concept_stub", "delete", 0.50, content)
+		}
 	}
 	sort.SliceStable(issues, func(i, j int) bool {
 		if issues[i].Score == issues[j].Score {
@@ -277,6 +285,37 @@ func (s *Store) hygieneIssuesLocked(opts HygieneOptions, now time.Time) []Hygien
 		return issues[i].Score > issues[j].Score
 	})
 	return issues
+}
+
+// conceptOrphanStubLocked reports a concept note that has no body of its own
+// (its content is just its short title, with no outgoing wikilinks) and that no
+// other note links to. Concepts are excluded from direct activation, and a stub
+// with no backlinks cannot be reached by graph spread either, so it is dead
+// weight that is safe to garbage-collect. Callers must hold s.mu.
+func (s *Store) conceptOrphanStubLocked(e *Entry) bool {
+	if e == nil || !isConceptEntry(e) {
+		return false
+	}
+	content := strings.TrimSpace(e.Content)
+	if content == "" {
+		return false // the "empty" rule already handles this
+	}
+	if strings.ContainsRune(content, '\n') || len([]rune(content)) > orphanConceptStubMaxRunes {
+		return false // has an explanatory body of its own
+	}
+	if len(e.Links) > 0 {
+		return false // links out to other notes
+	}
+	if s.graph != nil {
+		for _, name := range graphPublicNamesForEntry(e) {
+			for _, key := range graphKeysForLink(name) {
+				if len(s.graph.Backlinks[key]) > 0 {
+					return false // another note links to it
+				}
+			}
+		}
+	}
+	return true
 }
 
 func (s *Store) hygieneScannedLocked(opts HygieneOptions, now time.Time) int {

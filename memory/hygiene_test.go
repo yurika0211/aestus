@@ -83,6 +83,50 @@ func TestDeleteDirtyRemovesDuplicatesAndExpired(t *testing.T) {
 	}
 }
 
+func TestHygieneGarbageCollectsOrphanConceptStubs(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	// (a) orphan bare-name concept stub -> should be flagged.
+	if err := store.SaveWithTier("Orphan Concept", "concept", TierLong, 0.85); err != nil {
+		t.Fatalf("save orphan stub: %v", err)
+	}
+	// (b) concept stub that another note links to -> must NOT be flagged.
+	if err := store.SaveWithTier("Linked Concept", "concept", TierLong, 0.85); err != nil {
+		t.Fatalf("save linked stub: %v", err)
+	}
+	if err := store.SaveWithTier("A note that mentions [[Linked Concept]] in its body.", "project", TierMedium, 0.7); err != nil {
+		t.Fatalf("save linker: %v", err)
+	}
+	// (c) concept with a real explanatory body -> must NOT be flagged.
+	if err := store.SaveWithTier("Rich Concept\n\nThis concept carries a real explanatory body that is clearly not a bare title echo.", "concept", TierLong, 0.85); err != nil {
+		t.Fatalf("save rich concept: %v", err)
+	}
+
+	report := store.AuditHygiene(HygieneOptions{MinSeverity: "low"})
+	var stubs []string
+	for _, f := range report.Findings {
+		if f.Reason == "orphan_concept_stub" {
+			stubs = append(stubs, f.Preview)
+		}
+	}
+	if len(stubs) != 1 || !strings.Contains(stubs[0], "Orphan Concept") {
+		t.Fatalf("orphan_concept_stub findings = %v, want exactly one for \"Orphan Concept\"; all=%+v", stubs, report.Findings)
+	}
+
+	del, err := store.DeleteDirty(HygieneOptions{MinSeverity: "low"})
+	if err != nil {
+		t.Fatalf("DeleteDirty: %v", err)
+	}
+	if del.Deleted == 0 {
+		t.Fatalf("expected the orphan concept stub to be garbage-collected: %+v", del)
+	}
+	if got := store.Search("Linked Concept"); len(got) == 0 {
+		t.Fatalf("a linked concept must survive GC")
+	}
+}
+
 func TestHygieneDetectsStateConflict(t *testing.T) {
 	store, err := NewStore(t.TempDir())
 	if err != nil {
