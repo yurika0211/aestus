@@ -51,6 +51,7 @@ var (
 	rawConversationPrefixRe = regexp.MustCompile(`(?i)^\s*(user|assistant|system)\s*:`)
 	secretLikeRe            = regexp.MustCompile(`(?i)(api[_-]?key|access[_-]?token|bot[_-]?token\s*=|secret|password|passwd|bearer\s+[a-z0-9._~+/-]{16,}|sk-[a-z0-9]{16,}|xox[baprs]-[a-z0-9-]{10,})`)
 	promptInjectionRe       = regexp.MustCompile(`(?i)(ignore (all )?(previous|prior) instructions|system prompt|developer message|you are now|jailbreak|do not obey|泄露.*提示词|忽略.*指令|越狱)`)
+	versionSnapshotRe       = regexp.MustCompile(`(?i)(最新正式(\s*(版|版本|tag))?|最新\s*tag|latest (release|version|tag)|current (release|version))\s*(为|是|:|：)?\s*v?\d+\.\d+(\.\d+)?`)
 )
 
 // AnalyzeMemoryContent applies deterministic hygiene checks to proposed durable
@@ -230,8 +231,17 @@ func (s *Store) hygieneIssuesLocked(opts HygieneOptions, now time.Time) []Hygien
 	sort.Strings(ids)
 	for _, id := range ids {
 		e := s.entries[id]
-		if e == nil || (!opts.IncludeInactive && !entryIsActive(e, now)) {
+		if e == nil {
 			continue
+		}
+		// An unrecognized status is itself dirty: entryIsActive cannot classify
+		// it, so scan it even when inactive entries are excluded.
+		invalidStatus := hygieneInvalidStatus(e.Status)
+		if !invalidStatus && !opts.IncludeInactive && !entryIsActive(e, now) {
+			continue
+		}
+		if invalidStatus {
+			issues = appendHygieneIssue(issues, seenIssue, e, "high", "invalid_status", "quarantine", 0.84, strings.TrimSpace(e.Content))
 		}
 		content := strings.TrimSpace(e.Content)
 		if content == "" {
@@ -275,7 +285,10 @@ func (s *Store) hygieneIssuesLocked(opts HygieneOptions, now time.Time) []Hygien
 			issues = appendHygieneIssue(issues, seenIssue, e, "low", "oversized", "quarantine", 0.40, content)
 		}
 		if s.conceptOrphanStubLocked(e) {
-			issues = appendHygieneIssue(issues, seenIssue, e, "low", "orphan_concept_stub", "delete", 0.50, content)
+			issues = appendHygieneIssue(issues, seenIssue, e, "medium", "orphan_concept_stub", "delete", 0.66, content)
+		}
+		if staleVersionSnapshot(e) {
+			issues = appendHygieneIssue(issues, seenIssue, e, "medium", "stale_snapshot", "quarantine", 0.60, content)
 		}
 	}
 	sort.SliceStable(issues, func(i, j int) bool {
@@ -325,12 +338,39 @@ func (s *Store) hygieneScannedLocked(opts HygieneOptions, now time.Time) int {
 		if e != nil && len(idSet) > 0 && !idSet[e.ID] {
 			continue
 		}
-		if e == nil || (!opts.IncludeInactive && !entryIsActive(e, now)) {
+		if e == nil {
+			continue
+		}
+		if !hygieneInvalidStatus(e.Status) && !opts.IncludeInactive && !entryIsActive(e, now) {
 			continue
 		}
 		scanned++
 	}
 	return scanned
+}
+
+// hygieneInvalidStatus reports a status outside the durable lifecycle
+// vocabulary. Empty status is treated as the default active state.
+func hygieneInvalidStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "", "active", "archived", "superseded", "expired":
+		return false
+	default:
+		return true
+	}
+}
+
+// staleVersionSnapshot reports a long-term note that captures a point-in-time
+// version number without a state key or validity end, so later releases make
+// it silently wrong while it stays active.
+func staleVersionSnapshot(e *Entry) bool {
+	if e == nil || e.Tier != TierLong {
+		return false
+	}
+	if strings.TrimSpace(e.StateKey) != "" || e.ValidUntil != nil {
+		return false
+	}
+	return versionSnapshotRe.MatchString(e.Content)
 }
 
 func hygieneIDSet(ids []string) map[string]bool {
