@@ -89,7 +89,7 @@ func (s *Store) CompactShortTerm(ctx context.Context, opts CompactionOptions) (i
 
 func compactionEligible(entry *Entry, now time.Time) bool {
 	return entryIsActive(entry, now) && !isConceptEntry(entry) &&
-		entry.StateKey == "" && entry.StateValue == "" && len(entry.Supersedes) == 0 && len(entry.RoutePolicies) == 0
+		len(entry.Resources) == 0 && entry.StateKey == "" && entry.StateValue == "" && len(entry.Supersedes) == 0 && len(entry.RoutePolicies) == 0
 }
 
 func compactionKey(entry *Entry) string {

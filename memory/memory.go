@@ -13,6 +13,7 @@ import (
 	"github.com/yurika0211/aestus/memory/maintain"
 	"github.com/yurika0211/aestus/memory/note"
 	"github.com/yurika0211/aestus/memory/policy"
+	"github.com/yurika0211/aestus/memory/resource"
 )
 
 // Durable vault API.
@@ -92,6 +93,7 @@ type RouteOptions = policy.RouteOptions
 
 // SaveOptions carries optional Obsidian and temporal-state metadata.
 type SaveOptions struct {
+	Resources     []resource.Ref
 	Tags          []string
 	Links         []string
 	Aliases       []string
@@ -193,6 +195,10 @@ func (s *Store) saveWithOptionsResultLocked(content, category string, tier Tier,
 		return SaveResult{}, err
 	}
 	opts.RoutePolicies = policies
+	opts.Resources, err = mergeResourceRefs(nil, opts.Resources)
+	if err != nil {
+		return SaveResult{}, err
+	}
 	opts = enrichSaveOptionsWithConcepts(content, category, opts)
 	entryLinks := normalizeMemoryLinks(append(opts.Links, extractWikiLinks(content)...))
 
@@ -205,7 +211,12 @@ func (s *Store) saveWithOptionsResultLocked(content, category string, tier Tier,
 		if strings.EqualFold(strings.TrimSpace(e.Content), normalized) &&
 			strings.EqualFold(e.Category, category) {
 			// 已存在：更新访问时间和标签，但不重复写入
+			refs, err := mergeResourceRefs(e.Resources, opts.Resources)
+			if err != nil {
+				return SaveResult{}, err
+			}
 			s.stageLocked(e.ID)
+			e.Resources = refs
 			e.AccessedAt = time.Now()
 			if len(opts.Tags) > 0 {
 				e.Tags = mergeTags(e.Tags, opts.Tags)
@@ -285,6 +296,7 @@ func (s *Store) saveWithOptionsResultLocked(content, category string, tier Tier,
 	}
 	entry := &Entry{
 		ID:            s.generateID(),
+		Resources:     opts.Resources,
 		Content:       content,
 		Category:      category,
 		Tier:          tier,
@@ -1109,6 +1121,9 @@ func (s *Store) Dedup() int {
 	// 每组保留权重最高的
 	best := make(map[dedupKey]*Entry)
 	for _, e := range s.entries {
+		if len(e.Resources) > 0 {
+			continue
+		}
 		key := dedupKey{
 			content:  strings.ToLower(strings.TrimSpace(e.Content)),
 			category: strings.ToLower(strings.TrimSpace(e.Category)),
@@ -1130,8 +1145,8 @@ func (s *Store) Dedup() int {
 
 	// 删除不在保留列表中的
 	var toDelete []string
-	for id := range s.entries {
-		if !keep[id] {
+	for id, e := range s.entries {
+		if len(e.Resources) == 0 && !keep[id] {
 			toDelete = append(toDelete, id)
 		}
 	}

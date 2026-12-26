@@ -267,7 +267,7 @@ func (s *Store) hygieneIssuesLocked(opts HygieneOptions, now time.Time) []Hygien
 			issues = appendHygieneIssue(issues, seenIssue, e, "medium", "low_confidence_long_term", "quarantine", 0.62, content)
 		}
 		key := hygieneDuplicateKey(e)
-		if key != "" {
+		if key != "" && len(e.Resources) == 0 {
 			if existing := normalizedByContent[key]; existing != nil {
 				loser := lowerValueEntry(existing, e, now)
 				issues = appendHygieneIssue(issues, seenIssue, loser, "medium", "duplicate", "delete", 0.70, loser.Content)

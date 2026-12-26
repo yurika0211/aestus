@@ -103,7 +103,7 @@ func (s *Store) Remember(ctx context.Context, request RememberRequest) (Remember
 		return RememberResult{}, fmt.Errorf("invalid write mode %q", mode)
 	}
 	proposed := Entry{
-		Content: request.Content, Category: request.Category, Tier: request.Tier,
+		Resources: opts.Resources, Content: request.Content, Category: request.Category, Tier: request.Tier,
 		Importance: request.Importance, Tags: opts.Tags, StateKey: opts.StateKey, StateValue: opts.StateValue,
 		Status: opts.Status, ValidFrom: opts.ValidFrom, ValidUntil: opts.ValidUntil, ExpiresAt: opts.ExpiresAt,
 		Links: opts.Links, Aliases: opts.Aliases, Confidence: opts.Confidence, RoutePolicies: opts.RoutePolicies,
