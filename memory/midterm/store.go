@@ -43,6 +43,8 @@ type MidTermStore struct {
 	mu           sync.RWMutex
 	summaries    map[string]*SessionSummary // key: session ID
 	paths        map[string]string          // key: session ID, value: relative note path
+	revisions    map[string]notemd.Revision
+	duplicates   map[string]bool
 	dir          string
 	maxSummaries int // 最大摘要数量（默认 100）
 }
@@ -58,12 +60,13 @@ func NewMidTermStore(dir string, maxSummaries int) (*MidTermStore, error) {
 	s := &MidTermStore{
 		summaries:    make(map[string]*SessionSummary),
 		paths:        make(map[string]string),
+		revisions:    make(map[string]notemd.Revision),
+		duplicates:   make(map[string]bool),
 		dir:          dir,
 		maxSummaries: maxSummaries,
 	}
 	if err := s.load(); err != nil {
-		// 加载失败不阻塞，使用空 store
-		fmt.Printf("[midterm] warning: failed to load: %v\n", err)
+		return nil, err
 	}
 	return s, nil
 }
@@ -73,9 +76,11 @@ func (s *MidTermStore) SaveSessionSummary(summary *SessionSummary) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if summary.SessionID == "" {
+	if summary == nil || strings.TrimSpace(summary.SessionID) == "" {
 		return fmt.Errorf("session_id is required")
 	}
+	candidate := *summary
+	summary = &candidate
 	normalizeSessionSummaryForSave(summary)
 	if strings.TrimSpace(summary.RawSummary) == "" &&
 		len(summary.Topics) == 0 &&
@@ -86,19 +91,41 @@ func (s *MidTermStore) SaveSessionSummary(summary *SessionSummary) error {
 	}
 
 	// 如果已存在同 ID，合并
-	if existing, ok := s.summaries[summary.SessionID]; ok {
-		s.mergeSummary(existing, summary)
-		normalizeSessionSummaryForSave(existing)
-	} else {
-		s.summaries[summary.SessionID] = summary
+	id := summary.SessionID
+	if s.duplicates[id] {
+		return fmt.Errorf("duplicate session ID %s", id)
 	}
-
-	// 超过最大数量时，删除最旧的
+	if existing := s.summaries[id]; existing != nil {
+		merged := *existing
+		s.mergeSummary(&merged, summary)
+		normalizeSessionSummaryForSave(&merged)
+		summary = &merged
+	}
+	if summary.CreatedAt.IsZero() {
+		summary.CreatedAt = time.Now()
+	}
+	rel := s.paths[id]
+	if rel == "" {
+		rel = uniqueSessionNotePath(s.dir, summary, nil, "")
+	}
+	path := filepath.Join(s.dir, rel)
+	body := []byte(renderSessionSummaryNote(summary))
+	rev := notemd.Digest(body)
+	if rev != s.revisions[id] {
+		if err := s.revisions[id].Write(path, body); err != nil {
+			return fmt.Errorf("write session note %s: %w", path, err)
+		}
+	} else if err := rev.Check(path); err != nil {
+		return err
+	}
+	s.summaries[id] = summary
+	s.paths[id] = rel
+	s.revisions[id] = rev
+	// Never evict the previous summary until its replacement is durable.
 	if len(s.summaries) > s.maxSummaries {
-		s.evictOldest()
+		return s.evictOldest()
 	}
-
-	return s.persist()
+	return nil
 }
 
 // mergeSummary 合并摘要（保留更丰富的信息）
@@ -275,16 +302,13 @@ func (s *MidTermStore) ExpireOldSummaries(olderThan time.Duration) int {
 		}
 	}
 
+	removed := 0
 	for _, id := range toDelete {
-		s.removeSummaryFileLocked(id)
-		delete(s.summaries, id)
+		if err := s.removeSummaryFileLocked(id); err == nil {
+			removed++
+		}
 	}
-
-	if len(toDelete) > 0 {
-		s.persist()
-	}
-
-	return len(toDelete)
+	return removed
 }
 
 // Get 获取指定会话的摘要
@@ -332,13 +356,11 @@ func (s *MidTermStore) Delete(sessionID string) error {
 		return fmt.Errorf("summary not found: %s", sessionID)
 	}
 
-	s.removeSummaryFileLocked(sessionID)
-	delete(s.summaries, sessionID)
-	return s.persist()
+	return s.removeSummaryFileLocked(sessionID)
 }
 
 // evictOldest 驱逐最旧的摘要（调用方需持有锁）
-func (s *MidTermStore) evictOldest() {
+func (s *MidTermStore) evictOldest() error {
 	var oldestID string
 	var oldestTime time.Time
 
@@ -350,48 +372,7 @@ func (s *MidTermStore) evictOldest() {
 	}
 
 	if oldestID != "" {
-		s.removeSummaryFileLocked(oldestID)
-		delete(s.summaries, oldestID)
-	}
-}
-
-func (s *MidTermStore) persist() error {
-	if err := os.MkdirAll(s.dir, 0700); err != nil {
-		return fmt.Errorf("create midterm dir: %w", err)
-	}
-	ids := make([]string, 0, len(s.summaries))
-	for id := range s.summaries {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	usedPaths := make(map[string]string, len(ids))
-	for _, id := range ids {
-		if rel := filepath.ToSlash(strings.TrimSpace(s.paths[id])); rel != "" {
-			usedPaths[rel] = id
-		}
-	}
-	for _, id := range ids {
-		sm := s.summaries[id]
-		if sm == nil {
-			continue
-		}
-		normalizeSessionSummaryForSave(sm)
-		if sm.CreatedAt.IsZero() {
-			sm.CreatedAt = time.Now()
-		}
-		rel := filepath.ToSlash(strings.TrimSpace(s.paths[sm.SessionID]))
-		if rel == "" {
-			rel = uniqueSessionNotePath(s.dir, sm, usedPaths, "")
-			s.paths[sm.SessionID] = rel
-			usedPaths[rel] = sm.SessionID
-		}
-		path := filepath.Join(s.dir, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-			return fmt.Errorf("create session note dir: %w", err)
-		}
-		if err := os.WriteFile(path, []byte(renderSessionSummaryNote(sm)), 0600); err != nil {
-			return fmt.Errorf("write session note %s: %w", path, err)
-		}
+		return s.removeSummaryFileLocked(oldestID)
 	}
 	return nil
 }
@@ -426,21 +407,32 @@ func (s *MidTermStore) load() error {
 	}
 	return filepath.Walk(s.dir, func(path string, info os.FileInfo, err error) error {
 		if err != nil || info == nil {
-			return nil
+			return err
 		}
 		if info.IsDir() {
+			if info.Name() == ".lh-index" || info.Name() == ".obsidian" {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		if strings.ToLower(filepath.Ext(path)) != ".md" {
 			return nil
 		}
-		sm, ok, err := parseSessionSummaryNote(path, s.dir)
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		sm, ok, err := decodeSessionSummaryNote(raw)
 		if err != nil {
 			return fmt.Errorf("parse session note %s: %w", path, err)
 		}
 		if !ok {
 			return nil
 		}
+		if s.summaries[sm.SessionID] != nil {
+			s.duplicates[sm.SessionID] = true
+		}
+		s.revisions[sm.SessionID] = notemd.Digest(raw)
 		s.summaries[sm.SessionID] = sm
 		rel, err := filepath.Rel(s.dir, path)
 		if err != nil {
@@ -657,11 +649,7 @@ func renderSessionSummaryNote(sm *SessionSummary) string {
 	return b.String()
 }
 
-func parseSessionSummaryNote(path, root string) (*SessionSummary, bool, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, false, err
-	}
+func decodeSessionSummaryNote(raw []byte) (*SessionSummary, bool, error) {
 	fmRaw, body, ok := notemd.SplitFrontmatter(string(raw))
 	if !ok {
 		return nil, false, nil
@@ -692,13 +680,21 @@ func parseSessionSummaryNote(path, root string) (*SessionSummary, bool, error) {
 	return sm, true, nil
 }
 
-func (s *MidTermStore) removeSummaryFileLocked(sessionID string) {
-	rel := s.paths[sessionID]
-	if rel == "" {
-		return
+func (s *MidTermStore) removeSummaryFileLocked(id string) error {
+	if s.duplicates[id] {
+		return fmt.Errorf("duplicate session ID %s", id)
 	}
-	_ = os.Remove(filepath.Join(s.dir, filepath.FromSlash(rel)))
-	delete(s.paths, sessionID)
+	path := filepath.Join(s.dir, s.paths[id])
+	if err := s.revisions[id].Check(path); err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil {
+		return err
+	}
+	delete(s.paths, id)
+	delete(s.revisions, id)
+	delete(s.summaries, id)
+	return nil
 }
 
 // GenerateSessionSummary 从对话消息生成结构化会话摘要

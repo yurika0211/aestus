@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -168,22 +166,15 @@ func (s *Store) summarizeLocked(ids []string, content, category string) error {
 	}
 	entry.Links = normalizeMemoryLinks(entry.Links)
 	entry.Aliases = dedupSlice(entry.Aliases)
+	s.stageLocked(entry.ID)
 	s.entries[entry.ID] = entry
-	defer s.rebuildGraphLocked()
 	if err := s.persist(); err != nil {
-		// Keep sources available even when writing the summary fails.
-		delete(s.entries, entry.ID)
-		delete(s.paths, entry.ID)
 		return err
 	}
 	for _, source := range sources {
-		if source.Path != "" {
-			if err := os.Remove(filepath.Join(s.dir, filepath.FromSlash(source.Path))); err != nil && !os.IsNotExist(err) {
-				return fmt.Errorf("remove summarized source %s: %w", source.ID, err)
-			}
+		if err := s.removeEntryLocked(source.ID); err != nil {
+			return fmt.Errorf("remove summarized source %s: %w", source.ID, err)
 		}
-		delete(s.entries, source.ID)
-		delete(s.paths, source.ID)
 	}
 	return nil
 }

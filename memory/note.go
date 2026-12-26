@@ -345,11 +345,7 @@ func renderMemoryNote(e *Entry) string {
 	return b.String()
 }
 
-func parseMemoryNote(path, root string) (*Entry, bool, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, false, err
-	}
+func decodeMemoryNote(path, root string, raw []byte) (*Entry, bool, error) {
 	fmRaw, body, ok := splitFrontmatter(string(raw))
 	if !ok {
 		return nil, false, nil

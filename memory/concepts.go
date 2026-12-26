@@ -288,11 +288,10 @@ func (s *Store) ensureConceptEntriesLocked(links []string) {
 			Status:     "active",
 			ValidFrom:  now,
 			BlockID:    blockIDForEntry(id),
-			Path:       conceptNotePath(spec.Name),
 		}
 		entry.Links = normalizeMemoryLinks(spec.Related)
+		s.stageLocked(entry.ID)
 		s.entries[entry.ID] = entry
-		s.paths[entry.ID] = entry.Path
 	}
 }
 

@@ -173,11 +173,12 @@ func (s *Store) Remember(ctx context.Context, request RememberRequest) (Remember
 			continue
 		}
 		if entry := s.entries[id]; entry != nil && entry.Status != "superseded" {
+			s.stageLocked(id)
 			entry.Status = "superseded"
 			result.Superseded = append(result.Superseded, id)
 		}
 	}
-	if err := s.persist(); err != nil {
+	if err := s.persist(saved.ID); err != nil {
 		return RememberResult{}, fmt.Errorf("persist memory (commit may be partial; do not automatically retry): %w", err)
 	}
 	result.Path = s.entries[saved.ID].Path

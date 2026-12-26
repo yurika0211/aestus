@@ -51,6 +51,7 @@ func TestMigrateGraphMemoryApplyEnrichesAndArchivesDirty(t *testing.T) {
 
 	for _, entry := range store.entries {
 		if strings.Contains(entry.Content, "QQ official") {
+			store.stageLocked(entry.ID)
 			entry.Links = nil
 			entry.Aliases = nil
 			entry.Tags = nil

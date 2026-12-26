@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/yurika0211/aestus/internal/notemd"
 	"github.com/yurika0211/aestus/memory/maintain"
 	"github.com/yurika0211/aestus/memory/note"
 	"github.com/yurika0211/aestus/memory/policy"
@@ -51,6 +52,10 @@ type Store struct {
 	mu                 sync.RWMutex
 	entries            map[string]*Entry // key: entry ID
 	paths              map[string]string // key: entry ID, value: relative note path
+	before             map[string]*Entry // staged ID -> previous value, nil for insert
+	revisions          map[string]notemd.Revision
+	duplicates         map[string]bool
+	accessDirty        map[string]bool
 	graph              *GraphIndex
 	activationReranker ActivationReranker
 	dir                string
@@ -117,10 +122,14 @@ func NewStore(dir string) (*Store, error) {
 		return nil, fmt.Errorf("create memory dir: %w", err)
 	}
 	s := &Store{
-		entries: make(map[string]*Entry),
-		paths:   make(map[string]string),
-		graph:   newGraphIndex(),
-		dir:     dir,
+		entries:     make(map[string]*Entry),
+		paths:       make(map[string]string),
+		before:      make(map[string]*Entry),
+		revisions:   make(map[string]notemd.Revision),
+		duplicates:  make(map[string]bool),
+		accessDirty: make(map[string]bool),
+		graph:       newGraphIndex(),
+		dir:         dir,
 	}
 	if err := s.load(); err != nil {
 		return nil, err
@@ -163,7 +172,7 @@ func (s *Store) SaveWithOptionsResult(content, category string, tier Tier, impor
 	if err != nil || result.ID == "" {
 		return result, err
 	}
-	if err := s.persist(); err != nil {
+	if err := s.persist(result.ID); err != nil {
 		return SaveResult{}, err
 	}
 	result.Path = s.entries[result.ID].Path
@@ -186,7 +195,6 @@ func (s *Store) saveWithOptionsResultLocked(content, category string, tier Tier,
 	opts.RoutePolicies = policies
 	opts = enrichSaveOptionsWithConcepts(content, category, opts)
 	entryLinks := normalizeMemoryLinks(append(opts.Links, extractWikiLinks(content)...))
-	s.ensureConceptEntriesLocked(entryLinks)
 
 	// 去重检查：同 category + 同 content（忽略前后空白）不重复写入
 	normalized := strings.TrimSpace(content)
@@ -197,7 +205,7 @@ func (s *Store) saveWithOptionsResultLocked(content, category string, tier Tier,
 		if strings.EqualFold(strings.TrimSpace(e.Content), normalized) &&
 			strings.EqualFold(e.Category, category) {
 			// 已存在：更新访问时间和标签，但不重复写入
-			prev := *e
+			s.stageLocked(e.ID)
 			e.AccessedAt = time.Now()
 			if len(opts.Tags) > 0 {
 				e.Tags = mergeTags(e.Tags, opts.Tags)
@@ -251,10 +259,11 @@ func (s *Store) saveWithOptionsResultLocked(content, category string, tier Tier,
 			}
 			e.Links = normalizeMemoryLinks(append(e.Links, extractWikiLinks(e.Content)...))
 			e.Aliases = dedupSlice(e.Aliases)
-			if err := s.checkNoteGrowthLocked(e, &prev); err != nil {
-				*e = prev
+			if err := s.checkNoteGrowthLocked(e, s.before[e.ID]); err != nil {
+				s.rollbackLocked()
 				return SaveResult{}, err
 			}
+			s.ensureConceptEntriesLocked(entryLinks)
 			return SaveResult{
 				ID:              e.ID,
 				Path:            e.Path,
@@ -302,7 +311,9 @@ func (s *Store) saveWithOptionsResultLocked(content, category string, tier Tier,
 	if err := s.checkNoteSize(entry); err != nil {
 		return SaveResult{}, err
 	}
+	s.stageLocked(entry.ID)
 	s.entries[entry.ID] = entry
+	s.ensureConceptEntriesLocked(entryLinks)
 	return SaveResult{
 		ID:      entry.ID,
 		Path:    entry.Path,
@@ -350,6 +361,7 @@ func (s *Store) SaveShortTermTTL(content, category string, ttl time.Duration) er
 	for _, e := range s.entries {
 		if strings.EqualFold(strings.TrimSpace(e.Content), normalized) &&
 			strings.EqualFold(e.Category, category) {
+			s.stageLocked(e.ID)
 			e.AccessedAt = time.Now()
 			if tier := TierShort; tier > e.Tier {
 				e.Tier = tier
@@ -384,6 +396,7 @@ func (s *Store) SaveShortTermTTL(content, category string, ttl time.Duration) er
 	if err := s.checkNoteSize(entry); err != nil {
 		return err
 	}
+	s.stageLocked(entry.ID)
 	s.entries[entry.ID] = entry
 	return s.persist()
 }
@@ -402,15 +415,7 @@ func (s *Store) Expire() int {
 		}
 	}
 
-	for _, id := range toDelete {
-		s.removeEntryFileLocked(id)
-		delete(s.entries, id)
-	}
-
-	if len(toDelete) > 0 {
-		s.persist()
-	}
-	return len(toDelete)
+	return s.removeEntriesLocked(toDelete)
 }
 
 // Get returns a record-value snapshot under the read lock. Nested metadata
@@ -473,6 +478,7 @@ func (s *Store) SupersedeEntries(ids []string) ([]string, error) {
 		if strings.EqualFold(strings.TrimSpace(e.Status), "superseded") {
 			continue
 		}
+		s.stageLocked(e.ID)
 		e.Status = "superseded"
 		changed = append(changed, id)
 	}
@@ -480,7 +486,13 @@ func (s *Store) SupersedeEntries(ids []string) ([]string, error) {
 		return nil, nil
 	}
 	if err := s.persist(); err != nil {
-		return changed, err
+		committed := changed[:0]
+		for _, id := range changed {
+			if s.entries[id].Status == "superseded" {
+				committed = append(committed, id)
+			}
+		}
+		return committed, err
 	}
 	return changed, nil
 }
@@ -684,18 +696,16 @@ func (s *Store) ActivationReranker() ActivationReranker {
 	return s.activationReranker
 }
 
-// Close releases optional resources owned by pluggable memory components.
+// Close checkpoints access counters and releases optional resources.
 func (s *Store) Close() error {
 	if s == nil {
 		return nil
 	}
-	s.mu.RLock()
-	reranker := s.activationReranker
-	s.mu.RUnlock()
-	if closer, ok := reranker.(closeableActivationReranker); ok {
-		return closer.Close()
+	err := s.FlushAccessStats()
+	if closer, ok := s.ActivationReranker().(closeableActivationReranker); ok {
+		return errors.Join(err, closer.Close())
 	}
-	return nil
+	return err
 }
 
 // RecordActivationFeedback sends weak downstream usage feedback to the active
@@ -1004,9 +1014,7 @@ func (s *Store) Delete(id string) error {
 	if _, ok := s.entries[id]; !ok {
 		return fmt.Errorf("memory not found: %s", id)
 	}
-	s.removeEntryFileLocked(id)
-	delete(s.entries, id)
-	return s.persist()
+	return s.removeEntryLocked(id)
 }
 
 // Promote 将记忆提升到更高层级
@@ -1019,6 +1027,10 @@ func (s *Store) Promote(id string) error {
 		return fmt.Errorf("memory not found: %s", id)
 	}
 
+	if e.Tier == TierLong {
+		return nil
+	}
+	s.stageLocked(id)
 	switch e.Tier {
 	case TierShort:
 		e.Tier = TierMedium
@@ -1026,9 +1038,7 @@ func (s *Store) Promote(id string) error {
 	case TierMedium:
 		e.Tier = TierLong
 		e.Importance = max(e.Importance, 0.8)
-	case TierLong:
-		// 已经是最高层级
-		return nil
+
 	}
 
 	return s.persist()
@@ -1052,15 +1062,7 @@ func (s *Store) Decay(threshold float64) int {
 		}
 	}
 
-	for _, id := range toDelete {
-		s.removeEntryFileLocked(id)
-		delete(s.entries, id)
-	}
-
-	if len(toDelete) > 0 {
-		s.persist()
-	}
-	return len(toDelete)
+	return s.removeEntriesLocked(toDelete)
 }
 
 // Summarize 将多条记忆压缩为一条摘要
@@ -1134,15 +1136,7 @@ func (s *Store) Dedup() int {
 		}
 	}
 
-	for _, id := range toDelete {
-		s.removeEntryFileLocked(id)
-		delete(s.entries, id)
-	}
-
-	if len(toDelete) > 0 {
-		s.persist()
-	}
-	return len(toDelete)
+	return s.removeEntriesLocked(toDelete)
 }
 
 // PurgeCategory 删除指定分类的所有记忆
@@ -1157,15 +1151,7 @@ func (s *Store) PurgeCategory(category string) int {
 		}
 	}
 
-	for _, id := range toDelete {
-		s.removeEntryFileLocked(id)
-		delete(s.entries, id)
-	}
-
-	if len(toDelete) > 0 {
-		s.persist()
-	}
-	return len(toDelete)
+	return s.removeEntriesLocked(toDelete)
 }
 
 // Count 返回总记忆数

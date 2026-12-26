@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/yurika0211/aestus/internal/notemd"
 )
 
 // NoteRenameOptions controls human-readable Obsidian note renaming.
@@ -66,13 +68,40 @@ func (s *Store) RenameNotes(opts NoteRenameOptions) (NoteRenameReport, error) {
 	report.WouldPruneDuplicates = len(duplicatePlans)
 	report.DuplicatePruneEntries = duplicatePlans
 	if opts.Apply {
+		if err := s.applyDuplicatePrunePlansLocked(duplicatePlans, &report); err != nil {
+			return report, err
+		}
+		// This explicit disk scan also reconciles externally changed paths,
+		// additions and removals. Keep pending statistics for unchanged files.
+		for id, old := range s.entries {
+			if _, ok := canonical[id]; !ok {
+				s.graph.update(old, nil)
+				delete(s.entries, id)
+				delete(s.paths, id)
+				delete(s.revisions, id)
+				delete(s.accessDirty, id)
+			}
+		}
+		clear(s.duplicates)
 		for id, file := range canonical {
+			var n int64
+			fmt.Sscanf(id, "mem_%d_%d", new(int64), &n)
+			if n > s.nextID {
+				s.nextID = n
+			}
+			old := s.entries[id]
+			if old != nil && s.revisions[id] == file.Revision && s.accessDirty[id] {
+				file.Entry.AccessCount = old.AccessCount
+				file.Entry.AccessedAt = old.AccessedAt
+			} else {
+				delete(s.accessDirty, id)
+			}
+			s.graph.update(old, file.Entry)
 			s.entries[id] = file.Entry
 			s.paths[id] = file.Rel
+			s.revisions[id] = file.Revision
 		}
-		s.ensureConceptEntriesLocked(renameNotesEntryLinks(s.entries))
 	}
-
 	ids := sortedMemoryEntryIDs(s.entries)
 	used := make(map[string]string, len(ids))
 	for _, id := range ids {
@@ -121,57 +150,32 @@ func (s *Store) RenameNotes(opts NoteRenameOptions) (NoteRenameReport, error) {
 	if !opts.Apply {
 		return report, nil
 	}
-	if err := s.applyDuplicatePrunePlansLocked(duplicatePlans, &report); err != nil {
-		return report, err
-	}
-	if len(plans) == 0 {
-		if err := s.persist(); err != nil {
-			return report, err
-		}
-		if err := s.pruneDuplicateNotesAfterPersistLocked(&report); err != nil {
-			return report, err
-		}
-		return report, nil
-	}
-
+	defer s.rollbackLocked()
 	for _, plan := range plans {
-		oldPath := filepath.Join(s.dir, filepath.FromSlash(plan.From))
-		newPath := filepath.Join(s.dir, filepath.FromSlash(plan.To))
-		if err := os.MkdirAll(filepath.Dir(newPath), 0o700); err != nil {
-			return report, fmt.Errorf("create rename target dir: %w", err)
-		}
-		if err := os.Rename(oldPath, newPath); err != nil && !os.IsNotExist(err) {
+		if err := s.moveLocked(s.entries[plan.ID], plan.To); err != nil {
 			return report, fmt.Errorf("rename memory note %s to %s: %w", plan.From, plan.To, err)
-		}
-		if entry := s.entries[plan.ID]; entry != nil {
-			entry.Path = plan.To
-			s.paths[plan.ID] = plan.To
 		}
 		report.Renamed++
 	}
 	if err := s.rewriteIncomingLinksLocked(plans); err != nil {
 		return report, err
 	}
-	if err := s.persist(); err != nil {
-		return report, err
-	}
-	if err := s.pruneDuplicateNotesAfterPersistLocked(&report); err != nil {
-		return report, err
-	}
-	return report, nil
+	s.ensureConceptEntriesLocked(renameNotesEntryLinks(s.entries))
+	return report, s.persist()
 }
 
 type noteFileCandidate struct {
-	Entry   *Entry
-	Rel     string
-	ModTime time.Time
+	Entry    *Entry
+	Rel      string
+	ModTime  time.Time
+	Revision notemd.Revision
 }
 
 func (s *Store) planDuplicateNotePrunesLocked() ([]NoteDuplicatePlan, map[string]noteFileCandidate, error) {
 	byID := make(map[string][]noteFileCandidate)
 	err := filepath.Walk(s.dir, func(path string, info os.FileInfo, err error) error {
 		if err != nil || info == nil {
-			return nil
+			return err
 		}
 		if info.IsDir() {
 			switch info.Name() {
@@ -184,7 +188,11 @@ func (s *Store) planDuplicateNotePrunesLocked() ([]NoteDuplicatePlan, map[string
 		if strings.ToLower(filepath.Ext(path)) != ".md" {
 			return nil
 		}
-		entry, ok, err := parseMemoryNote(path, s.dir)
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		entry, ok, err := decodeMemoryNote(path, s.dir, raw)
 		if err != nil {
 			return err
 		}
@@ -194,7 +202,7 @@ func (s *Store) planDuplicateNotePrunesLocked() ([]NoteDuplicatePlan, map[string
 		byID[entry.ID] = append(byID[entry.ID], noteFileCandidate{
 			Entry:   entry,
 			Rel:     filepath.ToSlash(entry.Path),
-			ModTime: info.ModTime(),
+			ModTime: info.ModTime(), Revision: notemd.Digest(raw),
 		})
 		return nil
 	})
@@ -318,7 +326,15 @@ func (s *Store) applyDuplicatePrunePlansLocked(plans []NoteDuplicatePlan, report
 		if err := os.MkdirAll(filepath.Dir(backupPath), 0o700); err != nil {
 			return fmt.Errorf("create duplicate backup dir: %w", err)
 		}
-		if err := os.Rename(oldPath, backupPath); err != nil && !os.IsNotExist(err) {
+		for i := 1; ; i++ {
+			if _, err := os.Lstat(backupPath); os.IsNotExist(err) {
+				break
+			} else if err != nil {
+				return err
+			}
+			backupPath = fmt.Sprintf("%s.%d", filepath.Join(s.dir, filepath.FromSlash(backupRel)), i)
+		}
+		if err := os.Rename(oldPath, backupPath); err != nil {
 			return fmt.Errorf("prune duplicate memory note %s: %w", plan.Remove, err)
 		}
 		if report != nil {
@@ -326,28 +342,6 @@ func (s *Store) applyDuplicatePrunePlansLocked(plans []NoteDuplicatePlan, report
 		}
 	}
 	return nil
-}
-
-func (s *Store) pruneDuplicateNotesAfterPersistLocked(report *NoteRenameReport) error {
-	plans, canonical, err := s.planDuplicateNotePrunesLocked()
-	if err != nil {
-		return err
-	}
-	if len(plans) == 0 {
-		return nil
-	}
-	for id, file := range canonical {
-		s.entries[id] = file.Entry
-		s.paths[id] = file.Rel
-	}
-	if report != nil {
-		report.WouldPruneDuplicates += len(plans)
-		report.DuplicatePruneEntries = append(report.DuplicatePruneEntries, plans...)
-	}
-	if err := s.applyDuplicatePrunePlansLocked(plans, report); err != nil {
-		return err
-	}
-	return s.persist()
 }
 
 // rewriteIncomingLinksLocked updates wikilinks that name a note by its old
@@ -374,15 +368,28 @@ func (s *Store) rewriteIncomingLinksLocked(plans []NoteRenamePlan) error {
 		return nil
 	}
 	for _, entry := range s.entries {
-		if entry == nil || !incomingLinksNeedRename(entry.Content, renames) {
+		if entry == nil {
 			continue
 		}
-		updated := renameWikiLinkTargets(entry.Content, renames)
-		if updated == entry.Content {
+		updated := entry.Content
+		if incomingLinksNeedRename(entry.Content, renames) {
+			updated = renameWikiLinkTargets(entry.Content, renames)
+		}
+		links := append([]string(nil), entry.Links...)
+		changed := updated != entry.Content
+		for i, link := range links {
+			if name, ok := renames[graphKey(link)]; ok {
+				links[i] = name
+				changed = true
+			}
+		}
+		if !changed {
 			continue
 		}
+		s.stageLocked(entry.ID)
 		entry.Content = updated
-		entry.Links = normalizeMemoryLinks(extractWikiLinks(updated))
+		entry.Links = normalizeMemoryLinks(append(links, extractWikiLinks(updated)...))
+
 	}
 	return nil
 }
