@@ -196,10 +196,10 @@ func (s *Store) Activate(query string, opts ActivationOptions) []ActivationScore
 			if entry == nil || !entryIsActive(entry, now) {
 				continue
 			}
+			s.accessDirty[entry.ID] = true
 			entry.AccessCount++
 			entry.AccessedAt = now
 		}
-		_ = s.persist()
 	}
 
 	return activated

@@ -6,9 +6,15 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+
+	"github.com/yurika0211/aestus/internal/notemd"
 )
+
+// ErrNoteConflict means the on-disk file changed since it was read.
+var ErrNoteConflict = notemd.ErrConflict
 
 func (s *Store) load() error {
 	if err := s.ensureVaultDirs(); err != nil {
@@ -18,10 +24,10 @@ func (s *Store) load() error {
 	maxID := int64(0)
 	err := filepath.Walk(s.dir, func(path string, info os.FileInfo, err error) error {
 		if err != nil || info == nil {
-			return nil
+			return err
 		}
 		if info.IsDir() {
-			if info.Name() == ".lh-index" {
+			if info.Name() == ".lh-index" || info.Name() == ".obsidian" {
 				return filepath.SkipDir
 			}
 			return nil
@@ -29,7 +35,11 @@ func (s *Store) load() error {
 		if strings.ToLower(filepath.Ext(path)) != ".md" {
 			return nil
 		}
-		entry, ok, err := parseMemoryNote(path, s.dir)
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		entry, ok, err := decodeMemoryNote(path, s.dir, raw)
 		if err != nil {
 			return fmt.Errorf("parse note %s: %w", path, err)
 		}
@@ -42,6 +52,10 @@ func (s *Store) load() error {
 			s.OversizedNotes = append(s.OversizedNotes, entry.Path)
 			log.Printf("memory: note %s is %d bytes, over the %d byte note cap; it is loaded but will not be rewritten", entry.Path, info.Size(), DefaultMaxSingleFileBytes)
 		}
+		if s.entries[entry.ID] != nil {
+			s.duplicates[entry.ID] = true
+		}
+		s.revisions[entry.ID] = notemd.Digest(raw)
 		s.entries[entry.ID] = entry
 		s.paths[entry.ID] = entry.Path
 
@@ -60,53 +74,100 @@ func (s *Store) load() error {
 	return nil
 }
 
-func (s *Store) persist() error {
-	if err := s.ensureVaultDirs(); err != nil {
-		return err
+// stageLocked remembers the pre-edit value until that file commits. New
+// entries are staged before insertion. Only the owning writer holds s.mu.
+func (s *Store) stageLocked(id string) {
+	if _, ok := s.before[id]; ok {
+		return
 	}
-	ids := sortedMemoryEntryIDs(s.entries)
-	usedPaths := make(map[string]string, len(ids))
+	e := s.entries[id]
+	if e == nil {
+		s.before[id] = nil
+		return
+	}
+	prev := *e
+	s.before[id] = &prev
+	// Readers can still hold value snapshots with these backing arrays.
+	e.Tags = slices.Clone(e.Tags)
+	e.Aliases = slices.Clone(e.Aliases)
+	e.Links = slices.Clone(e.Links)
+	e.Supersedes = slices.Clone(e.Supersedes)
+	e.RoutePolicies = slices.Clone(e.RoutePolicies)
+}
+
+func (s *Store) rollbackLocked() {
+	for id, prev := range s.before {
+		if prev == nil {
+			delete(s.entries, id)
+		} else {
+			s.entries[id] = prev
+		}
+	}
+	clear(s.before)
+}
+
+func (s *Store) checkUniqueLocked(id string) error {
+	if s.duplicates[id] {
+		return fmt.Errorf("duplicate memory ID %s: resolve duplicate notes before writing", id)
+	}
+	return nil
+}
+
+// persist commits one note at a time. Publish replacement state before
+// superseding history. On failure, committed files stay visible and only
+// uncommitted edits roll back, including any auto-created concept entries.
+func (s *Store) persist(primary ...string) error {
+	defer s.rollbackLocked()
+	ids := sortedMemoryEntryIDs(s.before)
+	if len(primary) > 0 {
+		if i := slices.Index(ids, primary[0]); i > 0 {
+			ids[0], ids[i] = ids[i], ids[0]
+		}
+	}
+	for _, id := range ids {
+		if err := s.checkUniqueLocked(id); err != nil {
+			return err
+		}
+	}
 	for _, id := range ids {
 		e := s.entries[id]
-		if e == nil {
-			continue
-		}
-		if rel := strings.TrimSpace(e.Path); rel != "" {
-			usedPaths[filepath.ToSlash(rel)] = id
-		}
-	}
-	for _, id := range ids {
-		e := s.entries[id]
-		if e == nil {
-			continue
-		}
 		normalizeEntryForNote(e)
-		rel := filepath.ToSlash(strings.TrimSpace(e.Path))
-		if rel == "" {
-			rel = s.uniqueNotePathForEntry(e, usedPaths, "")
-			usedPaths[rel] = e.ID
-		}
-		e.Path = rel
-		s.paths[e.ID] = rel
-		path := filepath.Join(s.dir, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-			return fmt.Errorf("create note dir: %w", err)
+		if e.Path == "" {
+			e.Path = s.uniqueNotePathForEntry(e, nil, "")
 		}
 		body := []byte(renderMemoryNote(e))
 		if int64(len(body)) > s.maxSingleFileBytes() {
-			// A note that was already over the cap on disk is left alone so it
-			// cannot block every other write. Anything else is refused.
-			if st, err := os.Stat(path); err == nil && st.Size() > s.maxSingleFileBytes() {
-				continue
-			}
 			return s.noteTooLargeError(len(body))
 		}
-		if err := os.WriteFile(path, body, 0600); err != nil {
-			return fmt.Errorf("write memory note %s: %w", path, err)
+		path := filepath.Join(s.dir, e.Path)
+		rev := notemd.Digest(body)
+		if rev != s.revisions[id] {
+			if err := s.revisions[id].Write(path, body); err != nil {
+				return fmt.Errorf("write memory note %s: %w", path, err)
+			}
+		} else if err := rev.Check(path); err != nil {
+			return err
 		}
+		s.graph.update(s.before[id], e)
+		s.revisions[id] = rev
+		s.paths[id] = e.Path
+		delete(s.before, id)
+		delete(s.accessDirty, id)
 	}
-	s.rebuildGraphLocked()
 	return nil
+}
+
+// FlushAccessStats checkpoints only recalled notes. A normal write of the
+// same ID also checkpoints its counters. Pending counters are best effort
+// across crashes and remain pending on write failure.
+func (s *Store) FlushAccessStats() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for id := range s.accessDirty {
+		s.stageLocked(id)
+	}
+	return s.persist()
 }
 
 func (s *Store) noteTooLargeError(size int) error {
@@ -198,21 +259,68 @@ This directory is the Aestus durable memory source of truth.
 - The RAG SQLite database is for indexed documents, not durable user memory.
 - An external Obsidian app vault, .obsidian directory, or OBSIDIAN_VAULT_PATH is not required for Aestus memory.
 `) + "\n"
-	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+	if err := (notemd.Revision{}).Write(path, []byte(body)); err != nil {
 		return fmt.Errorf("write memory vault readme: %w", err)
 	}
 	return nil
 }
 
-func (s *Store) removeEntryFileLocked(id string) {
-	rel := s.paths[id]
-	if rel == "" {
-		if e, ok := s.entries[id]; ok {
-			rel = e.Path
+func (s *Store) removeEntryLocked(id string) error {
+	if err := s.checkUniqueLocked(id); err != nil {
+		return err
+	}
+	path := filepath.Join(s.dir, s.paths[id])
+	if err := s.revisions[id].Check(path); err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil {
+		return err
+	}
+	s.graph.update(s.entries[id], nil)
+	delete(s.entries, id)
+	delete(s.paths, id)
+	delete(s.revisions, id)
+	delete(s.accessDirty, id)
+	return nil
+}
+
+func (s *Store) removeEntriesLocked(ids []string) int {
+	removed := 0
+	for _, id := range ids {
+		if err := s.removeEntryLocked(id); err == nil {
+			removed++
+		} else {
+			log.Printf("memory: remove %s: %v", id, err)
 		}
 	}
-	if rel != "" {
-		_ = os.Remove(filepath.Join(s.dir, filepath.FromSlash(rel)))
-		delete(s.paths, id)
+	return removed
+}
+
+// A path-only move preserves the exact original bytes, including external
+// formatting. Subsequent content edits commit against the new path.
+func (s *Store) moveLocked(e *Entry, rel string) error {
+	if e.Path == rel {
+		return nil
 	}
+	if err := s.checkUniqueLocked(e.ID); err != nil {
+		return err
+	}
+	from, to := filepath.Join(s.dir, e.Path), filepath.Join(s.dir, rel)
+	if err := s.revisions[e.ID].Check(from); err != nil {
+		return err
+	}
+	if err := (notemd.Revision{}).Check(to); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(to), 0700); err != nil {
+		return err
+	}
+	if err := os.Rename(from, to); err != nil {
+		return err
+	}
+	prev := *e
+	e.Path = rel
+	s.paths[e.ID] = rel
+	s.graph.update(&prev, e)
+	return nil
 }

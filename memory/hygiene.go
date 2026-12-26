@@ -160,6 +160,7 @@ func (s *Store) RestoreHygiene(opts HygieneOptions) (HygieneReport, error) {
 		if !entryHasTag(e, "hygiene") && !entryHasTag(e, "dirty") {
 			continue
 		}
+		s.stageLocked(e.ID)
 		e.Status = "active"
 		e.Tags = mergeTags(e.Tags, []string{"hygiene-restored"})
 		report.Restored++
@@ -195,10 +196,12 @@ func (s *Store) applyHygiene(opts HygieneOptions, action string) (HygieneReport,
 		}
 		switch action {
 		case "delete":
-			s.removeEntryFileLocked(issue.ID)
-			delete(s.entries, issue.ID)
+			if err := s.removeEntryLocked(issue.ID); err != nil {
+				return report, err
+			}
 			report.Deleted++
 		default:
+			s.stageLocked(entry.ID)
 			entry.Status = "archived"
 			entry.Tags = mergeTags(entry.Tags, []string{"hygiene", "dirty", "hygiene-" + issue.Reason})
 			if entry.Confidence == 0 || entry.Confidence > 0.25 {
@@ -207,7 +210,7 @@ func (s *Store) applyHygiene(opts HygieneOptions, action string) (HygieneReport,
 			report.Quarantined++
 		}
 	}
-	if report.Quarantined > 0 || report.Deleted > 0 {
+	if report.Quarantined > 0 {
 		if err := s.persist(); err != nil {
 			return report, err
 		}
