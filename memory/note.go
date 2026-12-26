@@ -14,31 +14,33 @@ import (
 
 	"github.com/yurika0211/aestus/internal/notemd"
 	"github.com/yurika0211/aestus/memory/policy"
+	"github.com/yurika0211/aestus/memory/resource"
 )
 
 type memoryNoteFrontmatter struct {
-	ID            string        `yaml:"id"`
-	Type          string        `yaml:"type"`
-	Tier          string        `yaml:"tier"`
-	Category      string        `yaml:"category"`
-	Importance    float64       `yaml:"importance"`
-	AccessCount   int           `yaml:"access_count"`
-	CreatedAt     time.Time     `yaml:"created_at"`
-	AccessedAt    time.Time     `yaml:"accessed_at"`
-	Tags          []string      `yaml:"tags,omitempty"`
-	SummaryOf     []string      `yaml:"summary_of,omitempty"`
-	ExpiresAt     *time.Time    `yaml:"expires_at,omitempty"`
-	Status        string        `yaml:"status,omitempty"`
-	ValidFrom     time.Time     `yaml:"valid_from,omitempty"`
-	ValidUntil    *time.Time    `yaml:"valid_until,omitempty"`
-	Links         []string      `yaml:"links,omitempty"`
-	Aliases       []string      `yaml:"aliases,omitempty"`
-	StateKey      string        `yaml:"state_key,omitempty"`
-	StateValue    string        `yaml:"state_value,omitempty"`
-	Confidence    float64       `yaml:"confidence,omitempty"`
-	Supersedes    []string      `yaml:"supersedes,omitempty"`
-	RoutePolicies []RoutePolicy `yaml:"route_policies,omitempty"`
-	BlockID       string        `yaml:"block_id,omitempty"`
+	Resources     []resource.Ref `yaml:"resources,omitempty"`
+	ID            string         `yaml:"id"`
+	Type          string         `yaml:"type"`
+	Tier          string         `yaml:"tier"`
+	Category      string         `yaml:"category"`
+	Importance    float64        `yaml:"importance"`
+	AccessCount   int            `yaml:"access_count"`
+	CreatedAt     time.Time      `yaml:"created_at"`
+	AccessedAt    time.Time      `yaml:"accessed_at"`
+	Tags          []string       `yaml:"tags,omitempty"`
+	SummaryOf     []string       `yaml:"summary_of,omitempty"`
+	ExpiresAt     *time.Time     `yaml:"expires_at,omitempty"`
+	Status        string         `yaml:"status,omitempty"`
+	ValidFrom     time.Time      `yaml:"valid_from,omitempty"`
+	ValidUntil    *time.Time     `yaml:"valid_until,omitempty"`
+	Links         []string       `yaml:"links,omitempty"`
+	Aliases       []string       `yaml:"aliases,omitempty"`
+	StateKey      string         `yaml:"state_key,omitempty"`
+	StateValue    string         `yaml:"state_value,omitempty"`
+	Confidence    float64        `yaml:"confidence,omitempty"`
+	Supersedes    []string       `yaml:"supersedes,omitempty"`
+	RoutePolicies []RoutePolicy  `yaml:"route_policies,omitempty"`
+	BlockID       string         `yaml:"block_id,omitempty"`
 }
 
 var wikiLinkPattern = regexp.MustCompile(`!?\[\[([^\]|#]+)(?:[#|][^\]]*)?\]\]`)
@@ -295,6 +297,7 @@ func truncateRunes(s string, maxLen int) string {
 
 func renderMemoryNote(e *Entry) string {
 	fm := memoryNoteFrontmatter{
+		Resources:     e.Resources,
 		ID:            e.ID,
 		Type:          "memory",
 		Tier:          e.Tier.String(),
@@ -378,7 +381,11 @@ func decodeMemoryNote(path, root string, raw []byte) (*Entry, bool, error) {
 		return nil, false, fmt.Errorf("invalid route_policies: %w", err)
 	}
 
-	entry := &Entry{
+	refs, err := mergeResourceRefs(nil, fm.Resources)
+	if err != nil {
+		return nil, false, err
+	}
+	entry := &Entry{Resources: refs,
 		ID:            fm.ID,
 		Content:       content,
 		Category:      fm.Category,
