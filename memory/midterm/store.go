@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -166,6 +167,16 @@ func mergeStringSlices(a, b []string) []string {
 	return result
 }
 
+// Older versions saved the generated count and question echo even when
+// nobody answered. Match only the single-line format emitted by
+// generateRawSummary. Keep annotated notes and structured outcomes.
+var unansweredTemplate = regexp.MustCompile(`^Session with [0-9]+ user messages and 0 assistant responses\.( User asked about: [^\r\n]*\.)?$`)
+
+func (sm *SessionSummary) unansweredTemplateOnly() bool {
+	return len(sm.KeyDecisions) == 0 && len(sm.OpenQuestions) == 0 &&
+		strings.TrimSpace(sm.CodeContext) == "" && unansweredTemplate.MatchString(strings.TrimSpace(sm.RawSummary))
+}
+
 // SearchSummaries 关键词+时间衰减混合检索
 func (s *MidTermStore) SearchSummaries(query string, topK int) []SessionSummary {
 	s.mu.RLock()
@@ -187,6 +198,11 @@ func (s *MidTermStore) SearchSummaries(query string, topK int) []SessionSummary 
 	var scored []scoredSummary
 
 	for _, sm := range s.summaries {
+		// Filter before top-K so a prompt echo cannot displace a conclusion.
+		// Leave the original Markdown available through Get and ListAll.
+		if sm.unansweredTemplateOnly() {
+			continue
+		}
 		score := s.computeSearchScore(sm, queryLower, queryWords, now)
 		if score > 0 {
 			scored = append(scored, scoredSummary{summary: *sm, score: score})
