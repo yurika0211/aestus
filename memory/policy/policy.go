@@ -242,6 +242,9 @@ func routeStateMatches(entries []note.Entry, match RouteStateMatch) bool {
 }
 
 func renderRouteToolRequirement(requirement RouteToolRequirement, variables map[string]string) RouteToolRequirement {
+	// Policy snapshots share the call slice. Render into route-local storage
+	// so later queries and persistence still see the original templates.
+	requirement.Calls = append([]RouteToolCall(nil), requirement.Calls...)
 	for i := range requirement.Calls {
 		requirement.Calls[i].Arguments = renderRouteMap(requirement.Calls[i].Arguments, variables)
 	}
