@@ -287,7 +287,9 @@ func (s *Store) hygieneIssuesLocked(opts HygieneOptions, now time.Time) []Hygien
 			issues = appendHygieneIssue(issues, seenIssue, e, "medium", "low_confidence_long_term", "quarantine", 0.62, content)
 		}
 		scope := hygieneScope(e.Tags)
-		if contentKey := hygieneDuplicateKey(e); contentKey != "" && len(e.Resources) == 0 {
+		// An archived, superseded, expired or future note cannot stand in
+		// for a live one. IncludeInactive still audits its other findings.
+		if contentKey := hygieneDuplicateKey(e); contentKey != "" && len(e.Resources) == 0 && entryIsActive(e, now) {
 			key := group{scope, contentKey}
 			if existing := normalizedByContent[key]; existing != nil {
 				loser := lowerValueEntry(existing, e, now)
@@ -353,6 +355,11 @@ func (s *Store) conceptOrphanStubLocked(e *Entry) bool {
 	}
 	if strings.ContainsRune(content, '\n') || len([]rune(content)) > orphanConceptStubMaxRunes {
 		return false // has an explanatory body of its own
+	}
+	// Length alone cannot distinguish a bare name from a short definition.
+	// Require the actual note title, never the body-derived fallback.
+	if e.Path == "" || !strings.EqualFold(entryDisplayTitle(e), content) {
+		return false
 	}
 	if len(e.Links) > 0 {
 		return false // links out to other notes
