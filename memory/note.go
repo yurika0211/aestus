@@ -348,6 +348,8 @@ func renderMemoryNote(e *Entry) string {
 	return b.String()
 }
 
+// decodeMemoryNote preserves missing fields until the caller has captured
+// audit metadata. Call normalizeEntryForNote before using the entry.
 func decodeMemoryNote(path, root string, raw []byte) (*Entry, bool, error) {
 	fmRaw, body, ok := splitFrontmatter(string(raw))
 	if !ok {
@@ -410,7 +412,6 @@ func decodeMemoryNote(path, root string, raw []byte) (*Entry, bool, error) {
 		BlockID:       fm.BlockID,
 		Path:          filepath.ToSlash(rel),
 	}
-	normalizeEntryForNote(entry)
 	return entry, true, nil
 }
 

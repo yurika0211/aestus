@@ -21,6 +21,7 @@ func (s *Store) load() error {
 		return err
 	}
 
+	s.missingStatus = make(map[string]bool)
 	maxID := int64(0)
 	err := filepath.Walk(s.dir, func(path string, info os.FileInfo, err error) error {
 		if err != nil || info == nil {
@@ -46,6 +47,10 @@ func (s *Store) load() error {
 		if !ok {
 			return nil
 		}
+		if strings.TrimSpace(entry.Status) == "" {
+			s.missingStatus[entry.ID] = true
+		}
+		normalizeEntryForNote(entry)
 		// The cap is enforced on writes only. Dropping an existing note here
 		// would hide it, and saving again would create a duplicate file.
 		if info.Size() > DefaultMaxSingleFileBytes {
@@ -153,6 +158,7 @@ func (s *Store) persist(primary ...string) error {
 		s.paths[id] = e.Path
 		delete(s.before, id)
 		delete(s.accessDirty, id)
+		delete(s.missingStatus, id)
 	}
 	return nil
 }
@@ -281,6 +287,7 @@ func (s *Store) removeEntryLocked(id string) error {
 	delete(s.paths, id)
 	delete(s.revisions, id)
 	delete(s.accessDirty, id)
+	delete(s.missingStatus, id)
 	return nil
 }
 

@@ -710,6 +710,18 @@ func GenerateSessionSummary(sessionID, userID string, messages []shortterm.Conve
 		CodeContext:   extractCodeContext(messages),
 		RawSummary:    generateRawSummary(messages),
 	}
+	// A topic inferred from a prompt alone is not a session outcome. Avoid
+	// overwriting an existing conclusion or evicting one at capacity. Return
+	// a usable envelope so callers can still supply an explicit summary.
+	if len(summary.KeyDecisions) == 0 && len(summary.OpenQuestions) == 0 && summary.CodeContext == "" {
+		for _, turn := range messages {
+			if turn.Role == "assistant" && strings.TrimSpace(turn.Content) != "" {
+				return summary
+			}
+		}
+		summary.Topics = nil
+		summary.RawSummary = ""
+	}
 	return summary
 }
 
