@@ -7,13 +7,18 @@ Aestus keeps memory inspectable on disk and treats Markdown notes as the durable
 ```text
 query
   -> lexical and alias terms
-  -> direct memory activation
+  -> direct memory activation in the visible scope
+  -> evidence filtering before graph seeds
   -> optional wikilink/backlink/tag graph spread
   -> optional tidal rerank
   -> ordered SearchResult values
 ```
 
 `Store.Search` uses `DefaultActivationOptions`, including one graph hop by default. Call `Activate` directly when a caller needs score components and graph paths. `Route` uses a bounded, read only activation path and returns typed constraints, risks, required tools, and temporal notes from matching `RoutePolicy` values.
+
+Active recall matches ASCII terms at word boundaries and keeps Han substring matching. A literal single character is still searchable. English question words and auxiliaries are ignored as isolated seeds when the query has content terms. Explicit historical searches retain the broader term list.
+
+When a complete phrase is present, a match on just one of its words does not become a seed through repeated tags, popularity or tier. With a stronger alternative, a single inferred term appearing on its own in at least three visible notes and at least 10% of the visible store also needs corroboration. An explicit link can still surface a related note. A shared tag alone cannot reintroduce a rejected match. Equal scores favor newer notes, then the smaller note ID in lexical order.
 
 ## Short and mid term state
 
@@ -22,6 +27,8 @@ query
 `MidTermStore` writes structured `SessionSummary` records as Markdown. Use a directory such as `filepath.Join(vaultDir, "30_Sessions")` and a bounded summary count. `GenerateSessionSummary` provides a deterministic extractor for topics, decisions, questions, and code context.
 
 ## Tidal reranker
+
+The default settings only change scores. With aggressive feedback settings the memory adapter can omit a competing result for the same exact query alias. This requires negative feedback that reduces its score by more than half, plus a positively reinforced alternative scoring more than twice as high. This filter runs before access accounting and does not edit either note. A weak score is not proof that a note is obsolete.
 
 The tidal component is optional and conservative. It is a post recall reranker, so a store remains useful without it and the base activation score remains dominant. A typical setup is:
 

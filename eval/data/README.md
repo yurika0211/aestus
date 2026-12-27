@@ -34,3 +34,13 @@ go test ./eval/ -run TestLongMemEvalDataset -count=1 -v \
 The score is session-level retrieval. `recall_all@5` is the share of questions whose evidence sessions all appear in the top 5 notes. Abstention questions are skipped. No model is called.
 
 Dataset and metric: https://github.com/xiaowu0162/LongMemEval (MIT).
+
+## Active search with distractors
+
+Run this optional diagnostic with the public Oracle file from the repository root.
+
+```bash
+go test ./eval -count=1 -v -run '^TestActiveRecallWithDistractors$' -longmemeval eval/data/longmemeval_oracle.json
+```
+
+The official adapter includes historical notes. This diagnostic uses active search with one graph hop, samples every fourth row starting at index zero, skips abstentions and adds twelve sessions from other questions at a deterministic stride of 17. Equal note ages control for recency. Recall@5 averages the fraction of gold session IDs found per question. MRR@5 uses the first gold rank. The non-gold share is pooled across returned results. Cross-question distractors have no independent relevance judgments, so report this stress test separately from official benchmark scores.
