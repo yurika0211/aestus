@@ -534,6 +534,23 @@ func TestRoutePolicyPersistsAndRendersStructuredArguments(t *testing.T) {
 	if args["subject"] != "deploy release" || args["limit"] != 2 {
 		t.Fatalf("unexpected rendered arguments: %#v", args)
 	}
+
+	second := reloaded.Route("deploy other")
+	if len(second.ToolRequirements) != 1 || len(second.ToolRequirements[0].Calls) != 1 {
+		t.Fatal("missing second rendered policy")
+	}
+	if got := second.ToolRequirements[0].Calls[0].Arguments["subject"]; got != "deploy other" {
+		t.Fatalf("second synthetic query got %v, want deploy other", got)
+	}
+	if got := route.ToolRequirements[0].Calls[0].Arguments["subject"]; got != "deploy release" {
+		t.Fatalf("previous result changed: %v", got)
+	}
+	if len(second.Entries) == 0 || len(second.Entries[0].RoutePolicies) != 1 {
+		t.Fatal("missing policy on evidence")
+	}
+	if got := second.Entries[0].RoutePolicies[0].RequiredTools[0].Calls[0].Arguments["subject"]; got != "{{query}}" {
+		t.Fatalf("entry template overwritten: %v", got)
+	}
 	if len(route.AppliedPolicies) != 1 || route.AppliedPolicies[0].ID != policy.ID {
 		t.Fatalf("expected applied policy trace, got %#v", route.AppliedPolicies)
 	}
