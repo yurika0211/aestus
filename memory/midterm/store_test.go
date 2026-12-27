@@ -544,3 +544,41 @@ func TestMergeStringSlices(t *testing.T) {
 
 // 需要导入 fmt
 var _ = os.DevNull
+
+func TestUnansweredTemplateNeverOverwritesOrEvictsSummary(t *testing.T) {
+	dir := t.TempDir()
+	s, err := NewMidTermStore(dir, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	existing := &SessionSummary{SessionID: "existing", RawSummary: "retained conclusion", CreatedAt: time.Now().Add(-time.Hour)}
+	if err := s.SaveSessionSummary(existing); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"existing", "new"} {
+		sm := GenerateSessionSummary(id, "demo", []shortterm.ConversationTurn{{Role: "user", Content: "test debugging"}, {Role: "assistant", Content: "   "}})
+		if err := s.SaveSessionSummary(sm); err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := s.Get("existing"); !ok || got.RawSummary != "retained conclusion" || s.Count() != 1 {
+			t.Errorf("lost earlier summary: %+v", got)
+		}
+	}
+	for _, turns := range [][]shortterm.ConversationTurn{
+		{{Role: "user", Content: "Decided to use amber."}},
+		{{Role: "user", Content: "hello"}, {Role: "assistant", Content: "retained response"}},
+	} {
+		sm := GenerateSessionSummary("valid", "demo", turns)
+		if sm.RawSummary == "" {
+			t.Errorf("useful summary discarded: %+v", sm)
+		}
+	}
+	sm := GenerateSessionSummary("manual", "demo", []shortterm.ConversationTurn{{Role: "user", Content: "test"}})
+	sm.RawSummary = "explicit conclusion"
+	if err := s.SaveSessionSummary(sm); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := s.Get("manual"); !ok || got.RawSummary != "explicit conclusion" {
+		t.Fatal("explicit summary lost")
+	}
+}

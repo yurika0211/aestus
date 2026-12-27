@@ -199,6 +199,7 @@ func (s *Store) planDuplicateNotePrunesLocked() ([]NoteDuplicatePlan, map[string
 		if !ok || entry == nil || strings.TrimSpace(entry.ID) == "" {
 			return nil
 		}
+		normalizeEntryForNote(entry)
 		byID[entry.ID] = append(byID[entry.ID], noteFileCandidate{
 			Entry:   entry,
 			Rel:     filepath.ToSlash(entry.Path),

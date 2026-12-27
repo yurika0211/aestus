@@ -57,6 +57,7 @@ type Store struct {
 	revisions          map[string]notemd.Revision
 	duplicates         map[string]bool
 	accessDirty        map[string]bool
+	missingStatus      map[string]bool // legacy frontmatter, before applying the active default
 	graph              *GraphIndex
 	activationReranker ActivationReranker
 	dir                string
