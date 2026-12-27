@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"context"
 	"math"
 	"sort"
 	"strings"
@@ -151,6 +152,10 @@ func normalizeActivationOptions(opts ActivationOptions) ActivationOptions {
 // Activate computes query activation over active memories. It is the shared
 // scoring core for Search, SearchParallel, and future explain/debug paths.
 func (s *Store) Activate(query string, opts ActivationOptions) []ActivationScore {
+	return s.activateWithContext(context.Background(), query, opts)
+}
+
+func (s *Store) activateWithContext(ctx context.Context, query string, opts ActivationOptions) []ActivationScore {
 	if s == nil {
 		return nil
 	}
@@ -160,37 +165,30 @@ func (s *Store) Activate(query string, opts ActivationOptions) []ActivationScore
 	queryTerms := extractQueryTerms(queryLower)
 	now := time.Now()
 
-	if !opts.UpdateAccessStats {
-		s.mu.RLock()
-		activated := s.activateLocked(queryLower, queryTerms, now, opts)
-		reranker := s.activationReranker
-		s.mu.RUnlock()
-		if len(activated) == 0 {
-			return []ActivationScore{}
-		}
-		activated = applyActivationReranker(reranker, query, activated, now)
-		sortActivationScores(activated)
-		recordActivationEvent(reranker, query, activated, now)
-		return activated
-	}
-
-	s.mu.Lock()
-	activated := s.activateLocked(queryLower, queryTerms, now, opts)
-	if len(activated) == 0 {
-		s.mu.Unlock()
+	// Ranking reads the same snapshot regardless of the caller's accounting
+	// policy. Only the short access-counter commit needs exclusive access.
+	s.mu.RLock()
+	activated := s.activateLocked(ctx, queryLower, queryTerms, now, opts)
+	reranker := s.activationReranker
+	s.mu.RUnlock()
+	if len(activated) == 0 || ctx.Err() != nil {
 		return []ActivationScore{}
 	}
-	reranker := s.activationReranker
-	s.mu.Unlock()
-
 	activated = applyActivationReranker(reranker, query, activated, now)
-
 	sortActivationScores(activated)
+	if ctx.Err() != nil {
+		return nil
+	}
 	recordActivationEvent(reranker, query, activated, now)
 
 	if opts.UpdateAccessStats {
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		// Cancellation during a filter, reranker or lock wait must not dirty
+		// Markdown. Once admitted, apply the whole batch under this lock.
+		if ctx.Err() != nil {
+			return nil
+		}
 		for _, score := range activated {
 			entry := s.entries[score.EntryID]
 			if entry == nil || !entryIsActive(entry, now) {
@@ -235,14 +233,20 @@ func activationScoresToEntries(scores []ActivationScore) []Entry {
 	return entries
 }
 
-func (s *Store) activateLocked(queryLower string, queryTerms []string, now time.Time, opts ActivationOptions) []ActivationScore {
+func (s *Store) activateLocked(ctx context.Context, queryLower string, queryTerms []string, now time.Time, opts ActivationOptions) []ActivationScore {
 	// Resolve states over the entire visible set before top-K, so a stale
 	// lexical hit cannot displace the current version or influence graph spread.
 	visible := make([]Entry, 0, len(s.entries))
 	for _, entry := range s.entries {
+		if ctx.Err() != nil {
+			return nil
+		}
 		if entryIsActive(entry, now) && (opts.EntryFilter == nil || opts.EntryFilter(*entry)) {
 			visible = append(visible, *entry)
 		}
+	}
+	if ctx.Err() != nil {
+		return nil
 	}
 	active, _, _ := resolveActiveTemporalEntries(visible)
 	view := &Store{entries: make(map[string]*Entry, len(active)), graph: s.graph}

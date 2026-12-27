@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -565,6 +566,10 @@ type SearchResult struct {
 
 // SearchWithOptions searches memory with bounded filters and structured scores.
 func (s *Store) SearchWithOptions(query string, opts SearchOptions) []SearchResult {
+	return s.searchWithContext(context.Background(), query, opts)
+}
+
+func (s *Store) searchWithContext(ctx context.Context, query string, opts SearchOptions) []SearchResult {
 	if s == nil {
 		return nil
 	}
@@ -590,7 +595,7 @@ func (s *Store) SearchWithOptions(query string, opts SearchOptions) []SearchResu
 		activationLimit *= 3
 	}
 	if opts.IncludeInactive || opts.IncludeExpired || customAsOf {
-		return s.searchEntriesWithOptions(query, opts)
+		return s.searchEntriesWithOptions(ctx, query, opts)
 	}
 	filter := opts.EntryFilter
 	if strings.TrimSpace(opts.Category) != "" || opts.Tier != nil {
@@ -598,7 +603,7 @@ func (s *Store) SearchWithOptions(query string, opts SearchOptions) []SearchResu
 			return (opts.EntryFilter == nil || opts.EntryFilter(entry)) && memorySearchResultAllowed(entry, opts)
 		}
 	}
-	scores := s.Activate(query, ActivationOptions{
+	scores := s.activateWithContext(ctx, query, ActivationOptions{
 		EntryFilter:       filter,
 		Limit:             activationLimit,
 		IncludeGraph:      opts.IncludeGraph,
@@ -631,13 +636,16 @@ func (s *Store) SearchWithOptions(query string, opts SearchOptions) []SearchResu
 	return results
 }
 
-func (s *Store) searchEntriesWithOptions(query string, opts SearchOptions) []SearchResult {
+func (s *Store) searchEntriesWithOptions(ctx context.Context, query string, opts SearchOptions) []SearchResult {
 	queryLower := strings.ToLower(strings.TrimSpace(query))
 	queryTerms := extractQueryTerms(queryLower)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	results := make([]SearchResult, 0, len(s.entries))
 	for _, e := range s.entries {
+		if ctx.Err() != nil {
+			return nil
+		}
 		if e == nil || isConceptEntry(e) {
 			continue
 		}

@@ -185,7 +185,8 @@ func (s *Store) Remember(ctx context.Context, request RememberRequest) (Remember
 	return result, nil
 }
 
-// Recall checks cancellation before work and after the synchronous search.
+// Recall checks cancellation during filtering, before committing access stats,
+// and after the synchronous search.
 // It cannot interrupt a filesystem operation or a custom reranker in progress.
 func (s *Store) Recall(ctx context.Context, request RecallRequest) ([]SearchResult, error) {
 	if err := ctx.Err(); err != nil {
@@ -194,7 +195,7 @@ func (s *Store) Recall(ctx context.Context, request RecallRequest) ([]SearchResu
 	if s == nil {
 		return nil, ErrStoreUnavailable
 	}
-	results := s.SearchWithOptions(request.Query, request.Options)
+	results := s.searchWithContext(ctx, request.Query, request.Options)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
