@@ -5,11 +5,14 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 
@@ -166,6 +169,48 @@ func mergeStringSlices(a, b []string) []string {
 	return result
 }
 
+// Older versions saved the generated count and question echo even when
+// nobody answered. Match only the single-line format emitted by
+// generateRawSummary. Keep annotated notes and structured outcomes.
+const (
+	legacyPromptRunes = 80
+	legacyPromptCount = 3
+)
+
+var unansweredTemplate = regexp.MustCompile(`^Session with ([0-9]+) user messages and 0 assistant responses\.(?: User asked about: ([^\r\n]*)\.)?$`)
+var inlineSentence = regexp.MustCompile(`[。！？]|[.!?][[:space:]\p{Z}\p{Lu}\p{Han}]`)
+
+func (sm *SessionSummary) unansweredTemplateOnly() bool {
+	if len(sm.KeyDecisions) > 0 || len(sm.OpenQuestions) > 0 || strings.TrimSpace(sm.CodeContext) != "" {
+		return false
+	}
+	m := unansweredTemplate.FindStringSubmatch(strings.TrimSpace(sm.RawSummary))
+	if m == nil {
+		return false
+	}
+	if m[2] == "" {
+		return true
+	}
+	count, err := strconv.Atoi(m[1])
+	parts := strings.Split(m[2], "; ")
+	if err != nil || len(parts) != min(count, legacyPromptCount) {
+		return false
+	}
+	// Old summaries have no provenance marker. A second sentence might
+	// be a manual conclusion. Keep ambiguous notes searchable. Dotted
+	// versions, final punctuation and the generator's ellipsis are allowed.
+	for _, part := range parts {
+		n := utf8.RuneCountInString(part)
+		if n > legacyPromptRunes && !(n == legacyPromptRunes+3 && strings.HasSuffix(part, "...")) {
+			return false
+		}
+		if inlineSentence.MatchString(strings.TrimRight(part, ".!?。！？")) {
+			return false
+		}
+	}
+	return true
+}
+
 // SearchSummaries 关键词+时间衰减混合检索
 func (s *MidTermStore) SearchSummaries(query string, topK int) []SessionSummary {
 	s.mu.RLock()
@@ -187,6 +232,11 @@ func (s *MidTermStore) SearchSummaries(query string, topK int) []SessionSummary 
 	var scored []scoredSummary
 
 	for _, sm := range s.summaries {
+		// Filter before top-K so a prompt echo cannot displace a conclusion.
+		// Leave the original Markdown available through Get and ListAll.
+		if sm.unansweredTemplateOnly() {
+			continue
+		}
 		score := s.computeSearchScore(sm, queryLower, queryWords, now)
 		if score > 0 {
 			scored = append(scored, scoredSummary{summary: *sm, score: score})
@@ -628,7 +678,14 @@ func renderSessionSummaryNote(sm *SessionSummary) string {
 	b.WriteString("# Session " + title + "\n\n")
 	b.WriteString("## Summary\n\n")
 	b.WriteString(strings.TrimSpace(sm.RawSummary))
-	b.WriteString("\n\n^session-" + sessionBlockID(sm.SessionID) + "\n")
+	b.WriteString("\n\n")
+	b.WriteString(sessionSummaryFooter(sm))
+	return b.String()
+}
+
+func sessionSummaryFooter(sm *SessionSummary) string {
+	var b strings.Builder
+	b.WriteString("^session-" + sessionBlockID(sm.SessionID) + "\n")
 	if len(sm.KeyDecisions) > 0 {
 		b.WriteString("\n## Key Decisions\n\n")
 		for _, item := range sm.KeyDecisions {
@@ -649,8 +706,28 @@ func renderSessionSummaryNote(sm *SessionSummary) string {
 	return b.String()
 }
 
+// A user may append text below the block ID or put an H2 heading inside
+// the summary. Remove just the generated footer, not arbitrary sections.
+// A modified footer is not safe to discard: keep its text searchable.
+func sessionSummaryBody(body string, sm *SessionSummary) string {
+	lines := strings.Split(body, "\n")
+	for i, line := range lines {
+		if strings.TrimSpace(line) != "## Summary" {
+			continue
+		}
+		text := strings.Join(lines[i+1:], "\n")
+		footer := strings.TrimSuffix(sessionSummaryFooter(sm), "\n")
+		if head, tail, ok := strings.Cut(text, "\n"+footer); ok && (len(tail) == 0 || strings.HasPrefix(tail, "\n")) {
+			return head + tail
+		}
+		return text
+	}
+	return notemd.BodyWithoutTitle(body)
+}
+
 func decodeSessionSummaryNote(raw []byte) (*SessionSummary, bool, error) {
-	fmRaw, body, ok := notemd.SplitFrontmatter(string(raw))
+	// Normalize only the parser input. Revision checks still use the original bytes.
+	fmRaw, body, ok := notemd.SplitFrontmatter(strings.ReplaceAll(string(raw), "\r\n", "\n"))
 	if !ok {
 		return nil, false, nil
 	}
@@ -669,8 +746,8 @@ func decodeSessionSummaryNote(raw []byte) (*SessionSummary, bool, error) {
 		KeyDecisions:  fm.KeyDecisions,
 		OpenQuestions: fm.OpenQuestions,
 		CodeContext:   fm.CodeContext,
-		RawSummary:    strings.TrimSpace(notemd.BlockIDPattern.ReplaceAllString(notemd.Section(body, "Summary"), "")),
 	}
+	sm.RawSummary = strings.TrimSpace(notemd.BlockIDPattern.ReplaceAllString(sessionSummaryBody(body, sm), ""))
 	if sm.CreatedAt.IsZero() {
 		sm.CreatedAt = time.Now()
 	}
@@ -864,7 +941,7 @@ func generateRawSummary(messages []shortterm.ConversationTurn) string {
 	for _, msg := range messages {
 		switch msg.Role {
 		case "user":
-			userParts = append(userParts, trimSummary(msg.Content, 80))
+			userParts = append(userParts, trimSummary(msg.Content, legacyPromptRunes))
 		case "assistant":
 			assistantParts = append(assistantParts, trimSummary(msg.Content, 80))
 		}
@@ -876,10 +953,7 @@ func generateRawSummary(messages []shortterm.ConversationTurn) string {
 
 	if len(userParts) > 0 {
 		sb.WriteString("User asked about: ")
-		limit := 3
-		if len(userParts) < limit {
-			limit = len(userParts)
-		}
+		limit := min(legacyPromptCount, len(userParts))
 		for i := 0; i < limit; i++ {
 			if i > 0 {
 				sb.WriteString("; ")
