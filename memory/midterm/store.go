@@ -644,7 +644,14 @@ func renderSessionSummaryNote(sm *SessionSummary) string {
 	b.WriteString("# Session " + title + "\n\n")
 	b.WriteString("## Summary\n\n")
 	b.WriteString(strings.TrimSpace(sm.RawSummary))
-	b.WriteString("\n\n^session-" + sessionBlockID(sm.SessionID) + "\n")
+	b.WriteString("\n\n")
+	b.WriteString(sessionSummaryFooter(sm))
+	return b.String()
+}
+
+func sessionSummaryFooter(sm *SessionSummary) string {
+	var b strings.Builder
+	b.WriteString("^session-" + sessionBlockID(sm.SessionID) + "\n")
 	if len(sm.KeyDecisions) > 0 {
 		b.WriteString("\n## Key Decisions\n\n")
 		for _, item := range sm.KeyDecisions {
@@ -665,8 +672,28 @@ func renderSessionSummaryNote(sm *SessionSummary) string {
 	return b.String()
 }
 
+// A user may append text below the block ID or put an H2 heading inside
+// the summary. Remove just the generated footer, not arbitrary sections.
+// A modified footer is not safe to discard: keep its text searchable.
+func sessionSummaryBody(body string, sm *SessionSummary) string {
+	lines := strings.Split(body, "\n")
+	for i, line := range lines {
+		if strings.TrimSpace(line) != "## Summary" {
+			continue
+		}
+		text := strings.Join(lines[i+1:], "\n")
+		footer := strings.TrimSuffix(sessionSummaryFooter(sm), "\n")
+		if head, tail, ok := strings.Cut(text, "\n"+footer); ok && (len(tail) == 0 || strings.HasPrefix(tail, "\n")) {
+			return head + tail
+		}
+		return text
+	}
+	return notemd.BodyWithoutTitle(body)
+}
+
 func decodeSessionSummaryNote(raw []byte) (*SessionSummary, bool, error) {
-	fmRaw, body, ok := notemd.SplitFrontmatter(string(raw))
+	// Normalize only the parser input. Revision checks still use the original bytes.
+	fmRaw, body, ok := notemd.SplitFrontmatter(strings.ReplaceAll(string(raw), "\r\n", "\n"))
 	if !ok {
 		return nil, false, nil
 	}
@@ -685,8 +712,8 @@ func decodeSessionSummaryNote(raw []byte) (*SessionSummary, bool, error) {
 		KeyDecisions:  fm.KeyDecisions,
 		OpenQuestions: fm.OpenQuestions,
 		CodeContext:   fm.CodeContext,
-		RawSummary:    strings.TrimSpace(notemd.BlockIDPattern.ReplaceAllString(notemd.Section(body, "Summary"), "")),
 	}
+	sm.RawSummary = strings.TrimSpace(notemd.BlockIDPattern.ReplaceAllString(sessionSummaryBody(body, sm), ""))
 	if sm.CreatedAt.IsZero() {
 		sm.CreatedAt = time.Now()
 	}

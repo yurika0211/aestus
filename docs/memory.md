@@ -5,7 +5,7 @@ Aestus is a file first memory system extracted from LuckyAgent. Its durable sour
 ## Four layers
 
 1. **Short term** — `memory/shortterm` keeps the most recent messages and compresses overflow into a deterministic structured summary. `SessionShortTermStore` keeps buffers isolated by session.
-2. **Mid term** — `memory/midterm` writes `SessionSummary` records under a caller supplied directory, normally `30_Sessions`. `SearchSummaries` skips legacy single-line templates that report zero assistant replies and contain only counts or a copy of the prompt. Summaries with decisions, open questions, code context or additional lines remain searchable. The original notes remain available through `Get` and `ListAll`.
+2. **Mid term** — `memory/midterm` writes `SessionSummary` records under a caller supplied directory, normally `30_Sessions`. `SearchSummaries` skips legacy single-line templates that report zero assistant replies and contain only counts or a copy of the prompt. Summaries with decisions, open questions, code context or additional lines remain searchable. The original notes remain available through `Get` and `ListAll`. On reopen, search includes manual headings and conclusions below the generated footer. The reader accepts LF and CRLF, checks revisions against the original bytes, and skips a generated footer only when its contents still match the structured fields.
 3. **Durable** — `memory.Store` persists facts, preferences, rules, projects, decisions, and graph concepts as Markdown notes. `Search`, `Activate`, `Route`, and `GraphTopology` operate on this vault.
 4. **Tidal reranking** — `memory/tidal` adjusts post recall ordering from weak feedback. `TidalStore` keeps its optional SQLite telemetry separate from the Markdown source of truth.
 
