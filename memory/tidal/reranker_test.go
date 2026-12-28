@@ -252,3 +252,40 @@ func sortScores(scores []Score) {
 		}
 	}
 }
+
+func TestTidalReadDoesNotEraseEvidence(t *testing.T) {
+	now := time.Now()
+	r := NewTidalMemoryReranker(TidalRerankerConfig{LearningRate: 1, MaxBoost: 1, Beta: 1})
+	entry := Note{ID: "valve", Category: "retired", Tags: []string{"hydraulic"}, Tier: TierLong, CreatedAt: now.Add(-15 * time.Hour)}
+	r.ObserveFeedback(TidalFeedback{Entry: entry, At: now, Value: -1})
+	boost := func(n Note) float64 {
+		return r.RerankMemoryActivations("pump", []Score{{Entry: n, Score: 1}}, now)[0].Components.TidalBoost
+	}
+	before := boost(entry)
+	entry.AccessedAt = now
+	if got := boost(entry); before >= 0 || got != before {
+		t.Errorf("access discarded feedback: %v -> %v", before, got)
+	}
+	other := Note{ID: "weather", Tier: TierLong, Category: "log", CreatedAt: entry.CreatedAt, AccessedAt: now}
+	if got := boost(other); got != 0 {
+		t.Errorf("tier alone propagated %v", got)
+	}
+	r.ObserveFeedback(TidalFeedback{Entry: entry, At: now, Value: 1})
+	if got := boost(entry); got <= 0 {
+		t.Errorf("old feedback overrode recent %v", got)
+	}
+}
+
+func TestTidalReadHonorsMinimumSamples(t *testing.T) {
+	now := time.Now()
+	r := NewTidalMemoryReranker(TidalRerankerConfig{LearningRate: 1, MinSamples: 2})
+	entry := Note{Category: "monitor", CreatedAt: now.Add(-14 * time.Hour)}
+	for range 2 {
+		r.ObserveFeedback(TidalFeedback{Entry: entry, At: now, Value: -1})
+	}
+	entry.AccessedAt = now
+	r.ObserveFeedback(TidalFeedback{Entry: entry, At: now, Value: 1})
+	if got := r.RerankMemoryActivations("pump", []Score{{Entry: entry, Score: 1}}, now)[0].Components.TidalBoost; got != 0 {
+		t.Errorf("ignored incomplete recent samples: %v", got)
+	}
+}

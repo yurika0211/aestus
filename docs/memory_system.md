@@ -20,6 +20,10 @@ Active recall matches ASCII terms at word boundaries and keeps Han substring mat
 
 When a complete phrase is present, a match on just one of its words does not become a seed through repeated tags, popularity or tier. With a stronger alternative, a single inferred term appearing on its own in at least three visible notes and at least 10% of the visible store also needs corroboration. An explicit link can still surface a related note. A shared tag alone cannot reintroduce a rejected match. Equal scores favor newer notes, then the smaller note ID in lexical order.
 
+For a single request, overlapping alias lists count as one topic. A visible note covering two topics or an exact multiword phrase can displace a background match that relies on only one of those expansions. Such a note may still connect a graph walk to a stronger result. Explicit names, matching inline links, section references, state records and routing constraints retain their evidence. Filtering precedes truncation and access accounting.
+
+A narrow English lexical fallback pairs a freight object with a transport event on both sides. The vocabulary draws on [ParcelDelivery](https://schema.org/ParcelDelivery) and [DeliveryEvent](https://schema.org/DeliveryEvent). It does not use embeddings or generate graph seeds. It requires an unqualified request and one eligible event. It excludes completion, cancellation, return and negation cues from this fallback. It cannot identify an order or determine its actual status. Ordinary literal matches remain available.
+
 ## Short and mid term state
 
 `ShortTermBuffer` is volatile process state. It retains a bounded window of `ConversationTurn` values and emits a structured summary when messages overflow the window. `Message` is deliberately local and provider neutral so callers can convert the context to any chat API.
@@ -27,6 +31,8 @@ When a complete phrase is present, a match on just one of its words does not bec
 `MidTermStore` writes structured `SessionSummary` records as Markdown. Use a directory such as `filepath.Join(vaultDir, "30_Sessions")` and a bounded summary count. `GenerateSessionSummary` provides a deterministic extractor for topics, decisions, questions, and code context.
 
 ## Tidal reranker
+
+A read updates the access timestamp. If this moves a note into the first time bucket and no matching feature has observations there, the reranker can use the note's creation age. That bucket must meet the sample minimum for a category, tag or paired category or tag. Even a partial recent observation prevents fallback. The feedback store and timestamps are unchanged by this calculation.
 
 The default settings only change scores. With aggressive feedback settings the memory adapter can omit a competing result for the same exact query alias. This requires negative feedback that reduces its score by more than half, plus a positively reinforced alternative scoring more than twice as high. This filter runs before access accounting and does not edit either note. A weak score is not proof that a note is obsolete.
 

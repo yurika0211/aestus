@@ -271,6 +271,11 @@ func (s *Store) activateCandidatesLocked(queryLower string, queryTerms []string,
 	}
 
 	gate := activationGate{inferred: make(map[string][]string)}
+	origins := expansionGroups(queryLower)
+	var scope conceptScope
+	delivery := asksAboutDelivery(queryLower)
+	var fallback string
+	var deliveries int
 	for id, e := range s.entries {
 		if !entryIsActive(e, now) {
 			continue
@@ -278,8 +283,15 @@ func (s *Store) activateCandidatesLocked(queryLower string, queryTerms []string,
 		if isConceptEntry(e) {
 			continue
 		}
-		var evidence activationEvidence
+		evidence := activationEvidence{conceptEvidence: conceptEvidence{query: queryLower, origins: origins}}
 		components := matchActivationEvidence(e, queryLower, queryTerms, &evidence)
+		if delivery && deliveryEvidence(e.Content) {
+			deliveries++
+			if components.MatchScore() == 0 && deliveries == 1 {
+				fallback = id
+				components.Aliases = 0.16
+			}
+		}
 		matchScore := components.MatchScore()
 		if matchScore <= 0 {
 			continue
@@ -297,16 +309,33 @@ func (s *Store) activateCandidatesLocked(queryLower string, queryTerms []string,
 			DirectScore: total,
 		}
 		gate.observe(id, queryLower, evidence, components)
+		scope.consider(e, evidence)
+	}
+	// An unqualified lexical association cannot choose between shipments.
+	if deliveries > 1 && fallback != "" {
+		delete(scores, fallback)
 	}
 	rejected := gate.reject(len(queryTerms), len(s.entries))
 	for id := range rejected {
 		delete(scores, id)
+	}
+	// One expansion family repeated in several fields is background when
+	// another visible note already connects it to the rest of the query.
+	// Remove it as a seed. Explicit edges can still use it as a bridge.
+	for id := range scope.background {
+		if scope.isBackground(id) {
+			delete(scores, id)
+		}
 	}
 	if len(scores) == 0 {
 		return nil
 	}
 	if collectGraphSeeds {
 		for id := range scores {
+			// Do not seed a graph from an inferred association.
+			if id == fallback {
+				continue
+			}
 			graphSeeds = insertActivationSeed(graphSeeds, id, scores, opts.MaxGraphSeeds)
 		}
 		s.spreadActivationGraphLocked(scores, graphSeeds, now, opts, rejected)
@@ -318,6 +347,11 @@ func (s *Store) activateCandidatesLocked(queryLower string, queryTerms []string,
 	}
 	out := make([]ActivationScore, 0, outLimit)
 	for id, score := range scores {
+		// A heading or block points to concrete evidence. A bare association
+		// is not an independent match. Do this before top-K and access writes.
+		if scope.isBackground(id) && len(score.Excerpts) == 0 && !s.hasInlineReference(score) {
+			continue
+		}
 		entry := s.entries[id]
 		if !entryIsActive(entry, now) {
 			continue
@@ -418,11 +452,15 @@ func activationSeedBetter(leftID, rightID string, scores map[string]*ActivationS
 // Count distinct terms, so a token repeated in body, aliases and tags
 // cannot masquerade as three independent pieces of evidence.
 type activationEvidence struct {
+	conceptEvidence
+	bodyGroups     int
+	literalPhrase  bool
 	full, multiple bool
 	first          string
 }
 
 func (e *activationEvidence) hit(term string) {
+	e.observe(term)
 	if e.first == "" {
 		e.first = term
 	} else if term != e.first {
@@ -519,6 +557,10 @@ func matchActivationEvidence(e *Entry, queryLower string, queryTerms []string, e
 			evidence.hit(term)
 		}
 	}
+	evidence.bodyGroups = len(evidence.matched)
+	// An exact phrase with two distinct content terms is also an anchor
+	// (a modifier and its subject), even when only one word has aliases.
+	evidence.literalPhrase = evidence.full && evidence.multiple && components.Lexical >= 1 && len(strings.Fields(queryLower)) > 1
 	if termHits >= 2 {
 		components.Lexical += 0.25
 	}

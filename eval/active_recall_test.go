@@ -13,6 +13,17 @@ import (
 // Supply the public Oracle file explicitly. Never log questions or note text.
 // The distractors are unjudged, so non-gold hits are a proxy for noise.
 func TestActiveRecallWithDistractors(t *testing.T) {
+	runActiveRecall(t, false)
+}
+
+// Keep temporal questions outside the calibration slice and retain dates
+// for both evidence and distractors. This measures retrieval, not answers.
+func TestActiveRecallTemporalWithDates(t *testing.T) {
+	runActiveRecall(t, true)
+}
+
+func runActiveRecall(t *testing.T, datedTemporal bool) {
+	t.Helper()
 	if *longMemEvalData == "" {
 		t.Skip("pass -longmemeval with the public Oracle file")
 	}
@@ -24,7 +35,15 @@ func TestActiveRecallWithDistractors(t *testing.T) {
 	var recall, rr float64
 	var elapsed time.Duration
 	for i, c := range cases {
-		if i%4 != 0 || strings.HasSuffix(c.QuestionID, "_abs") {
+		inCalibration := i%4 == 0
+		if strings.HasSuffix(c.QuestionID, "_abs") {
+			continue
+		}
+		if datedTemporal {
+			if inCalibration || c.QuestionType != "temporal-reasoning" {
+				continue
+			}
+		} else if !inCalibration {
 			continue
 		}
 		if *longMemEvalLimit > 0 && n >= *longMemEvalLimit {
@@ -35,6 +54,7 @@ func TestActiveRecallWithDistractors(t *testing.T) {
 		}
 		c.HaystackSessionIDs = slices.Clone(c.HaystackSessionIDs)
 		c.HaystackSessions = slices.Clone(c.HaystackSessions)
+		c.HaystackDates = slices.Clone(c.HaystackDates)
 		// Fix the order independently of map iteration and test execution order.
 		target := len(c.HaystackSessionIDs) + 12
 		for d := 1; len(c.HaystackSessionIDs) < target && d < len(cases); d++ {
@@ -44,12 +64,21 @@ func TestActiveRecallWithDistractors(t *testing.T) {
 			}
 			c.HaystackSessionIDs = append(c.HaystackSessionIDs, other.HaystackSessionIDs[0])
 			c.HaystackSessions = append(c.HaystackSessions, other.HaystackSessions[0])
+			c.HaystackDates = append(c.HaystackDates, other.sessionDate(0))
 		}
 		if len(c.HaystackSessionIDs) != target {
 			t.Fatal("need 12 distinct distractors per question")
 		}
-		// Equal ages remove recency as a shortcut. Use the normal active path.
-		c.HaystackDates = nil
+		if datedTemporal {
+			for j := range c.HaystackSessionIDs {
+				if parseLongMemEvalDate(c.sessionDate(j), time.Time{}).IsZero() {
+					t.Fatalf("missing session date at row %d, session %d", i, j)
+				}
+			}
+		} else {
+			// Equal ages remove recency as a shortcut in the calibration slice.
+			c.HaystackDates = nil
+		}
 		dir := t.TempDir()
 		if err = writeLongMemEvalVault(dir, c, time.Now().Add(-time.Hour)); err != nil {
 			t.Fatal(err)
