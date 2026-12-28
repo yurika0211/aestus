@@ -7,10 +7,12 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 
@@ -170,11 +172,43 @@ func mergeStringSlices(a, b []string) []string {
 // Older versions saved the generated count and question echo even when
 // nobody answered. Match only the single-line format emitted by
 // generateRawSummary. Keep annotated notes and structured outcomes.
-var unansweredTemplate = regexp.MustCompile(`^Session with [0-9]+ user messages and 0 assistant responses\.( User asked about: [^\r\n]*\.)?$`)
+const (
+	legacyPromptRunes = 80
+	legacyPromptCount = 3
+)
+
+var unansweredTemplate = regexp.MustCompile(`^Session with ([0-9]+) user messages and 0 assistant responses\.(?: User asked about: ([^\r\n]*)\.)?$`)
+var inlineSentence = regexp.MustCompile(`[。！？]|[.!?][[:space:]\p{Z}\p{Lu}\p{Han}]`)
 
 func (sm *SessionSummary) unansweredTemplateOnly() bool {
-	return len(sm.KeyDecisions) == 0 && len(sm.OpenQuestions) == 0 &&
-		strings.TrimSpace(sm.CodeContext) == "" && unansweredTemplate.MatchString(strings.TrimSpace(sm.RawSummary))
+	if len(sm.KeyDecisions) > 0 || len(sm.OpenQuestions) > 0 || strings.TrimSpace(sm.CodeContext) != "" {
+		return false
+	}
+	m := unansweredTemplate.FindStringSubmatch(strings.TrimSpace(sm.RawSummary))
+	if m == nil {
+		return false
+	}
+	if m[2] == "" {
+		return true
+	}
+	count, err := strconv.Atoi(m[1])
+	parts := strings.Split(m[2], "; ")
+	if err != nil || len(parts) != min(count, legacyPromptCount) {
+		return false
+	}
+	// Old summaries have no provenance marker. A second sentence might
+	// be a manual conclusion. Keep ambiguous notes searchable. Dotted
+	// versions, final punctuation and the generator's ellipsis are allowed.
+	for _, part := range parts {
+		n := utf8.RuneCountInString(part)
+		if n > legacyPromptRunes && !(n == legacyPromptRunes+3 && strings.HasSuffix(part, "...")) {
+			return false
+		}
+		if inlineSentence.MatchString(strings.TrimRight(part, ".!?。！？")) {
+			return false
+		}
+	}
+	return true
 }
 
 // SearchSummaries 关键词+时间衰减混合检索
@@ -907,7 +941,7 @@ func generateRawSummary(messages []shortterm.ConversationTurn) string {
 	for _, msg := range messages {
 		switch msg.Role {
 		case "user":
-			userParts = append(userParts, trimSummary(msg.Content, 80))
+			userParts = append(userParts, trimSummary(msg.Content, legacyPromptRunes))
 		case "assistant":
 			assistantParts = append(assistantParts, trimSummary(msg.Content, 80))
 		}
@@ -919,10 +953,7 @@ func generateRawSummary(messages []shortterm.ConversationTurn) string {
 
 	if len(userParts) > 0 {
 		sb.WriteString("User asked about: ")
-		limit := 3
-		if len(userParts) < limit {
-			limit = len(userParts)
-		}
+		limit := min(legacyPromptCount, len(userParts))
 		for i := 0; i < limit; i++ {
 			if i > 0 {
 				sb.WriteString("; ")
