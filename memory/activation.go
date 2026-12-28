@@ -6,6 +6,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/yurika0211/aestus/memory/policy"
 )
 
 // ActivationOptions controls memory activation. The zero value is useful for
@@ -316,8 +318,23 @@ func (s *Store) activateCandidatesLocked(queryLower string, queryTerms []string,
 		delete(scores, fallback)
 	}
 	rejected := gate.reject(len(queryTerms), len(s.entries))
-	for id := range rejected {
-		delete(scores, id)
+	// A stronger ordinary fact does not invalidate a matching policy or
+	// its state requirements. Only consider active, visible direct hits.
+	// Keep the weak matches out of graph seeds even when routing needs them.
+	if len(rejected) > 0 {
+		var candidates []Entry
+		for id := range scores {
+			e := s.entries[id]
+			if len(e.RoutePolicies) > 0 || e.StateKey != "" {
+				candidates = append(candidates, *e)
+			}
+		}
+		keep := policy.MatchingEvidence(queryLower, candidates)
+		for id := range rejected {
+			if !keep[id] {
+				delete(scores, id)
+			}
+		}
 	}
 	// One expansion family repeated in several fields is background when
 	// another visible note already connects it to the rest of the query.
@@ -333,7 +350,7 @@ func (s *Store) activateCandidatesLocked(queryLower string, queryTerms []string,
 	if collectGraphSeeds {
 		for id := range scores {
 			// Do not seed a graph from an inferred association.
-			if id == fallback {
+			if id == fallback || rejected[id] {
 				continue
 			}
 			graphSeeds = insertActivationSeed(graphSeeds, id, scores, opts.MaxGraphSeeds)
