@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"strings"
 	"time"
 
 	"github.com/yurika0211/aestus/memory/tidal"
@@ -25,11 +26,26 @@ func (r *TidalReranker) RerankMemoryActivations(query string, scores []Activatio
 	if len(ranked) != len(scores) {
 		return scores
 	}
-	out := make([]ActivationScore, len(scores))
-	copy(out, scores)
-	for i := range out {
-		out[i].Score = ranked[i].Score
-		out[i].Components.TidalBoost = ranked[i].Components.TidalBoost
+	// A query can be an exact alias of competing versions. An aggressive
+	// feedback model may more than halve the old score yet leave the old
+	// version in every non-full top K. Require a stronger, positively
+	// supported alternative for that same alias before dropping the tail.
+	// Default (conservative) tidal weights cannot cross this boundary.
+	best := 0.0
+	for i, v := range ranked {
+		if v.Components.TidalBoost > 0 && v.Score > best && hasQueryAlias(scores[i].Entry, query) {
+			best = v.Score
+		}
+	}
+	out := make([]ActivationScore, 0, len(scores))
+	for i, v := range ranked {
+		candidate := scores[i]
+		if v.Components.TidalBoost < 0 && v.Score < candidate.Score/2 && v.Score < best/2 && hasQueryAlias(candidate.Entry, query) {
+			continue
+		}
+		candidate.Score = v.Score
+		candidate.Components.TidalBoost = v.Components.TidalBoost
+		out = append(out, candidate)
 	}
 	return out
 }
@@ -159,4 +175,17 @@ func kernelSnapshotsToTidal(in []TidalKernelSnapshot) []tidal.TidalKernelSnapsho
 		}
 	}
 	return out
+}
+
+func hasQueryAlias(e Entry, query string) bool {
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return false
+	}
+	for _, a := range e.Aliases {
+		if strings.EqualFold(strings.TrimSpace(a), query) {
+			return true
+		}
+	}
+	return false
 }

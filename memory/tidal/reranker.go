@@ -290,6 +290,16 @@ func (r *TidalMemoryReranker) boostLocked(query string, entry Note, now time.Tim
 		return 0
 	}
 
+	// A read resets the access delay to the first bucket. Until that
+	// bucket has observations of its own, retain learned evidence for
+	// the note's age. Tier or intent alone cannot justify transferring
+	// feedback. Even an incomplete recent sample stops this fallback.
+	if bin == 0 && !entry.CreatedAt.IsZero() && entry.AccessedAt.After(entry.CreatedAt) {
+		age := r.binLocked(now.Sub(entry.CreatedAt))
+		if age != bin && r.canUseAgeLocked(keys, age) {
+			bin = age
+		}
+	}
 	var sum float64
 	var weightSum float64
 	for _, key := range keys {
@@ -305,6 +315,26 @@ func (r *TidalMemoryReranker) boostLocked(query string, entry Note, now time.Tim
 		return 0
 	}
 	return clamp(sum/weightSum, -r.config.MaxBoost, r.config.MaxBoost)
+}
+
+func (r *TidalMemoryReranker) canUseAgeLocked(keys []string, age int) bool {
+	specific := false
+	for _, key := range keys {
+		k := r.kernels[key]
+		if k == nil || len(k.counts) == 0 {
+			continue
+		}
+		if k.counts[0] > 0 {
+			return false
+		}
+		if age < len(k.counts) && k.counts[age] >= r.config.MinSamples {
+			switch tidalFeatureName(key) {
+			case "tag", "category", "pair_tag", "pair_category":
+				specific = true
+			}
+		}
+	}
+	return specific
 }
 
 func (r *TidalMemoryReranker) keysForFeedbackLocked(feedback TidalFeedback) []string {
