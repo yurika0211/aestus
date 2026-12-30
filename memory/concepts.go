@@ -51,6 +51,28 @@ func extractQueryTerms(query string) []string {
 	return expandQueryTerms(query, dedupSlice(terms))
 }
 
+// Active recall feeds graph expansion and access accounting. A function
+// word alone must not seed either. Keep literal searches and leave the
+// broader terms used by historical lookups and temporal audits intact.
+func activationQueryTerms(query string) []string {
+	terms := extractQueryTerms(query)
+	content := terms[:0]
+	for _, term := range terms {
+		switch term {
+		case "the", "an", "and", "of", "in", "on", "to", "for", "at", "from", "with",
+			"is", "am", "are", "was", "were", "be", "been", "do", "does", "did", "have", "has", "had",
+			"will", "would", "can", "could", "should", "my", "me", "our", "we", "you", "your",
+			"it", "that", "this", "which", "what", "when", "how", "where", "who", "why":
+			continue
+		}
+		content = append(content, term)
+	}
+	if len(content) == 0 {
+		return terms
+	}
+	return content
+}
+
 // hanStopRunes are Han characters that almost never carry retrieval meaning in
 // a query. They are overwhelmingly grammatical: sentence-final particles,
 // question words, pronouns, demonstratives and coordinating conjunctions.
@@ -288,11 +310,10 @@ func (s *Store) ensureConceptEntriesLocked(links []string) {
 			Status:     "active",
 			ValidFrom:  now,
 			BlockID:    blockIDForEntry(id),
-			Path:       conceptNotePath(spec.Name),
 		}
 		entry.Links = normalizeMemoryLinks(spec.Related)
+		s.stageLocked(entry.ID)
 		s.entries[entry.ID] = entry
-		s.paths[entry.ID] = entry.Path
 	}
 }
 
@@ -410,7 +431,7 @@ func queryAliasRuleMatches(queryLower string, terms []string, triggers []string)
 		if trigger == "" {
 			continue
 		}
-		if strings.Contains(queryLower, trigger) {
+		if containsQueryText(queryLower, trigger) {
 			return true
 		}
 		for _, term := range terms {
@@ -418,6 +439,37 @@ func queryAliasRuleMatches(queryLower string, terms []string, triggers []string)
 				return true
 			}
 		}
+	}
+	return false
+}
+
+// containsQueryText matches lowercase ASCII words and numbers at token boundaries.
+// A substring such as "son" in "json" must not activate family expansion.
+// Han text keeps its substring semantics, including next to identifiers.
+func containsQueryText(text, term string) bool {
+	if term == "" {
+		return false
+	}
+	word := func(b byte) bool { return b >= 'a' && b <= 'z' || b >= '0' && b <= '9' }
+	left, right := word(term[0]), word(term[len(term)-1])
+	if !left && !right {
+		return strings.Contains(text, term)
+	}
+	for offset := 0; offset < len(text); {
+		idx := strings.Index(text[offset:], term)
+		if idx < 0 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(term)
+		// Allow simple plurals of alphabetic words (park/parks, kid/kids).
+		if len(term) >= 3 && term[len(term)-1] >= 'a' && term[len(term)-1] <= 'z' && end < len(text) && text[end] == 's' {
+			end++
+		}
+		if (!left || start == 0 || !word(text[start-1])) && (!right || end == len(text) || !word(text[end])) {
+			return true
+		}
+		offset = start + 1
 	}
 	return false
 }

@@ -100,16 +100,22 @@ block_id: mem-1
 	}
 }
 
-// reloadAndSave reopens the store and saves an unrelated memory, which
-// rewrites every note on disk.
+// Exercise the renderer with a real edit of the fixture note. Saving an
+// unrelated note no longer rewrites every file in the vault.
 func reloadAndSave(t *testing.T, dir string, i int) *Store {
 	t.Helper()
 	store, err := NewStore(dir)
 	if err != nil {
 		t.Fatalf("reload %d: %v", i, err)
 	}
-	if _, err := store.SaveWithOptionsResult("Unrelated fact.", "knowledge", TierLong, 0.4, SaveOptions{}); err != nil {
-		t.Fatalf("save unrelated memory %d: %v", i, err)
+	for id, e := range store.entries {
+		if e.Category == "knowledge" {
+			store.stageLocked(id)
+			e.AccessCount++
+		}
+	}
+	if err := store.persist(); err != nil {
+		t.Fatalf("rewrite %d: %v", i, err)
 	}
 	return store
 }

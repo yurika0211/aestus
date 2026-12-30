@@ -204,6 +204,7 @@ func TestRenameNotesApplyCreatesMissingConceptNotes(t *testing.T) {
 		BlockID:    "mem-1-1",
 		Links:      []string{"Legacy Concept"},
 	}
+	store.stageLocked(entry.ID)
 	store.entries[entry.ID] = entry
 	if err := store.persist(); err != nil {
 		t.Fatalf("persist legacy entry: %v", err)
@@ -242,6 +243,7 @@ func TestRenameNotesPrunesDuplicateConceptUsingStorePath(t *testing.T) {
 		BlockID:    blockIDForEntry(conceptID),
 		Path:       filepath.ToSlash(filepath.Join("70_Concepts", "Legacy Concept.md")),
 	}
+	store.stageLocked(concept.ID)
 	store.entries[concept.ID] = concept
 	store.paths[concept.ID] = concept.Path
 	if err := store.persist(); err != nil {

@@ -3,6 +3,7 @@ package memory
 import (
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -51,6 +52,7 @@ var (
 	rawConversationPrefixRe = regexp.MustCompile(`(?i)^\s*(user|assistant|system)\s*:`)
 	secretLikeRe            = regexp.MustCompile(`(?i)(api[_-]?key|access[_-]?token|bot[_-]?token\s*=|secret|password|passwd|bearer\s+[a-z0-9._~+/-]{16,}|sk-[a-z0-9]{16,}|xox[baprs]-[a-z0-9-]{10,})`)
 	promptInjectionRe       = regexp.MustCompile(`(?i)(ignore (all )?(previous|prior) instructions|system prompt|developer message|you are now|jailbreak|do not obey|泄露.*提示词|忽略.*指令|越狱)`)
+	versionSnapshotRe       = regexp.MustCompile(`(?i)(最新正式(\s*(版|版本|tag))?|最新\s*tag|latest (release|version|tag)|current (release|version))\s*(为|是|:|：)?\s*v?\d+\.\d+(\.\d+)?`)
 )
 
 // AnalyzeMemoryContent applies deterministic hygiene checks to proposed durable
@@ -146,11 +148,15 @@ func (s *Store) RestoreHygiene(opts HygieneOptions) (HygieneReport, error) {
 		Scanned: s.hygieneScannedLocked(opts, now),
 		Action:  "restore",
 	}
-	for _, e := range s.entries {
+	for _, id := range sortedMemoryEntryIDs(s.entries) {
+		if opts.MaxFindings > 0 && report.Restored >= opts.MaxFindings {
+			break
+		}
+		e := s.entries[id]
 		if e == nil {
 			continue
 		}
-		if len(idSet) > 0 && !idSet[e.ID] {
+		if idSet != nil && !idSet[e.ID] {
 			continue
 		}
 		if !strings.EqualFold(strings.TrimSpace(e.Status), "archived") {
@@ -159,6 +165,7 @@ func (s *Store) RestoreHygiene(opts HygieneOptions) (HygieneReport, error) {
 		if !entryHasTag(e, "hygiene") && !entryHasTag(e, "dirty") {
 			continue
 		}
+		s.stageLocked(e.ID)
 		e.Status = "active"
 		e.Tags = mergeTags(e.Tags, []string{"hygiene-restored"})
 		report.Restored++
@@ -187,26 +194,39 @@ func (s *Store) applyHygiene(opts HygieneOptions, action string) (HygieneReport,
 	if len(issues) == 0 {
 		return report, nil
 	}
+	quarantined := make(map[string]bool)
 	for _, issue := range issues {
+		// Legacy notes default to active. Review-only hints never authorize writes.
+		if issue.SuggestedAction == "review" {
+			continue
+		}
 		entry := s.entries[issue.ID]
 		if entry == nil {
 			continue
 		}
 		switch action {
 		case "delete":
-			s.removeEntryFileLocked(issue.ID)
-			delete(s.entries, issue.ID)
+			if err := s.removeEntryLocked(issue.ID); err != nil {
+				return report, err
+			}
 			report.Deleted++
 		default:
+			// Do not make a superseded or manually archived note restorable.
+			if !quarantined[entry.ID] && (strings.EqualFold(entry.Status, "superseded") || strings.EqualFold(entry.Status, "archived")) {
+				continue
+			}
+			s.stageLocked(entry.ID)
 			entry.Status = "archived"
 			entry.Tags = mergeTags(entry.Tags, []string{"hygiene", "dirty", "hygiene-" + issue.Reason})
-			if entry.Confidence == 0 || entry.Confidence > 0.25 {
-				entry.Confidence = 0.25
+			// Status already excludes the note from recall. Preserve the original
+			// confidence for restore, even when multiple rules match the same ID.
+			if !quarantined[entry.ID] {
+				quarantined[entry.ID] = true
+				report.Quarantined++
 			}
-			report.Quarantined++
 		}
 	}
-	if report.Quarantined > 0 || report.Deleted > 0 {
+	if report.Quarantined > 0 {
 		if err := s.persist(); err != nil {
 			return report, err
 		}
@@ -217,12 +237,13 @@ func (s *Store) applyHygiene(opts HygieneOptions, action string) (HygieneReport,
 func (s *Store) hygieneIssuesLocked(opts HygieneOptions, now time.Time) []HygieneIssue {
 	var issues []HygieneIssue
 	seenIssue := make(map[string]bool)
-	normalizedByContent := make(map[string]*Entry)
-	activeState := make(map[string]*Entry)
+	type group struct{ scope, key string }
+	normalizedByContent := make(map[group]*Entry)
+	stateEntries := make(map[group][]*Entry)
 	idSet := hygieneIDSet(opts.IDs)
 	ids := make([]string, 0, len(s.entries))
 	for id := range s.entries {
-		if len(idSet) > 0 && !idSet[id] {
+		if idSet != nil && !idSet[id] {
 			continue
 		}
 		ids = append(ids, id)
@@ -230,8 +251,20 @@ func (s *Store) hygieneIssuesLocked(opts HygieneOptions, now time.Time) []Hygien
 	sort.Strings(ids)
 	for _, id := range ids {
 		e := s.entries[id]
-		if e == nil || (!opts.IncludeInactive && !entryIsActive(e, now)) {
+		if e == nil {
 			continue
+		}
+		// An unrecognized status is itself dirty: entryIsActive cannot classify
+		// it, so scan it even when inactive entries are excluded.
+		invalidStatus := hygieneInvalidStatus(e.Status)
+		if !invalidStatus && !opts.IncludeInactive && !entryIsActive(e, now) {
+			continue
+		}
+		if s.missingStatus[id] {
+			issues = appendHygieneIssue(issues, seenIssue, e, "medium", "missing_status", "review", .55, e.Content)
+		}
+		if invalidStatus {
+			issues = appendHygieneIssue(issues, seenIssue, e, "high", "invalid_status", "quarantine", 0.84, strings.TrimSpace(e.Content))
 		}
 		content := strings.TrimSpace(e.Content)
 		if content == "" {
@@ -253,10 +286,16 @@ func (s *Store) hygieneIssuesLocked(opts HygieneOptions, now time.Time) []Hygien
 		if e.Tier == TierLong && e.Confidence > 0 && e.Confidence < 0.35 {
 			issues = appendHygieneIssue(issues, seenIssue, e, "medium", "low_confidence_long_term", "quarantine", 0.62, content)
 		}
-		key := hygieneDuplicateKey(e)
-		if key != "" {
+		scope := hygieneScope(e.Tags)
+		// An archived, superseded, expired or future note cannot stand in
+		// for a live one. IncludeInactive still audits its other findings.
+		if contentKey := hygieneDuplicateKey(e); contentKey != "" && len(e.Resources) == 0 && entryIsActive(e, now) {
+			key := group{scope, contentKey}
 			if existing := normalizedByContent[key]; existing != nil {
 				loser := lowerValueEntry(existing, e, now)
+				if loser == existing {
+					normalizedByContent[key] = e
+				}
 				issues = appendHygieneIssue(issues, seenIssue, loser, "medium", "duplicate", "delete", 0.70, loser.Content)
 			} else {
 				normalizedByContent[key] = e
@@ -264,18 +303,32 @@ func (s *Store) hygieneIssuesLocked(opts HygieneOptions, now time.Time) []Hygien
 		}
 		stateKey := strings.ToLower(strings.TrimSpace(e.StateKey))
 		if stateKey != "" && entryIsActive(e, now) {
-			if existing := activeState[stateKey]; existing != nil && !strings.EqualFold(strings.TrimSpace(existing.StateValue), strings.TrimSpace(e.StateValue)) {
-				loser := lowerConfidenceEntry(existing, e, now)
-				issues = appendHygieneIssue(issues, seenIssue, loser, "high", "state_conflict", "quarantine", 0.88, loser.Content)
-			} else {
-				activeState[stateKey] = e
-			}
+			key := group{scope, stateKey}
+			stateEntries[key] = append(stateEntries[key], e)
 		}
 		if len([]rune(content)) > MaxDurableMemoryContentRunes && e.Tier != TierLong {
 			issues = appendHygieneIssue(issues, seenIssue, e, "low", "oversized", "quarantine", 0.40, content)
 		}
 		if s.conceptOrphanStubLocked(e) {
-			issues = appendHygieneIssue(issues, seenIssue, e, "low", "orphan_concept_stub", "delete", 0.50, content)
+			issues = appendHygieneIssue(issues, seenIssue, e, "medium", "orphan_concept_stub", "delete", 0.66, content)
+		}
+		if staleVersionSnapshot(e) {
+			issues = appendHygieneIssue(issues, seenIssue, e, "medium", "stale_snapshot", "quarantine", 0.60, content)
+		}
+	}
+	// Compare every candidate with the strongest evidence in its group,
+	// not just the first ID. Supporting notes for the winning value may stay.
+	for _, entries := range stateEntries {
+		best := entries[0]
+		for _, e := range entries[1:] {
+			if lowerConfidenceEntry(best, e, now) == best {
+				best = e
+			}
+		}
+		for _, e := range entries {
+			if !strings.EqualFold(strings.TrimSpace(best.StateValue), strings.TrimSpace(e.StateValue)) {
+				issues = appendHygieneIssue(issues, seenIssue, e, "high", "state_conflict", "quarantine", .88, e.Content)
+			}
 		}
 	}
 	sort.SliceStable(issues, func(i, j int) bool {
@@ -293,7 +346,7 @@ func (s *Store) hygieneIssuesLocked(opts HygieneOptions, now time.Time) []Hygien
 // with no backlinks cannot be reached by graph spread either, so it is dead
 // weight that is safe to garbage-collect. Callers must hold s.mu.
 func (s *Store) conceptOrphanStubLocked(e *Entry) bool {
-	if e == nil || !isConceptEntry(e) {
+	if e == nil || !isConceptEntry(e) || len(e.Resources) > 0 {
 		return false
 	}
 	content := strings.TrimSpace(e.Content)
@@ -302,6 +355,11 @@ func (s *Store) conceptOrphanStubLocked(e *Entry) bool {
 	}
 	if strings.ContainsRune(content, '\n') || len([]rune(content)) > orphanConceptStubMaxRunes {
 		return false // has an explanatory body of its own
+	}
+	// Length alone cannot distinguish a bare name from a short definition.
+	// Require the actual note title, never the body-derived fallback.
+	if e.Path == "" || !strings.EqualFold(entryDisplayTitle(e), content) {
+		return false
 	}
 	if len(e.Links) > 0 {
 		return false // links out to other notes
@@ -322,15 +380,56 @@ func (s *Store) hygieneScannedLocked(opts HygieneOptions, now time.Time) int {
 	scanned := 0
 	idSet := hygieneIDSet(opts.IDs)
 	for _, e := range s.entries {
-		if e != nil && len(idSet) > 0 && !idSet[e.ID] {
+		if e != nil && idSet != nil && !idSet[e.ID] {
 			continue
 		}
-		if e == nil || (!opts.IncludeInactive && !entryIsActive(e, now)) {
+		if e == nil {
+			continue
+		}
+		if !hygieneInvalidStatus(e.Status) && !opts.IncludeInactive && !entryIsActive(e, now) {
 			continue
 		}
 		scanned++
 	}
 	return scanned
+}
+
+// hygieneInvalidStatus reports a status outside the durable lifecycle
+// vocabulary. Empty status is treated as the default active state.
+func hygieneInvalidStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "", "active", "archived", "superseded", "expired":
+		return false
+	default:
+		return true
+	}
+}
+
+// staleVersionSnapshot reports a long-term note that captures a point-in-time
+// version number without a state key or validity end, so later releases make
+// it silently wrong while it stays active.
+func staleVersionSnapshot(e *Entry) bool {
+	if e == nil || e.Tier != TierLong {
+		return false
+	}
+	if strings.TrimSpace(e.StateKey) != "" || e.ValidUntil != nil {
+		return false
+	}
+	return versionSnapshotRe.MatchString(e.Content)
+}
+
+// Scope labels are an unordered set. A conflict or duplicate in one
+// principal's notes must never nominate another principal's note for cleanup.
+func hygieneScope(tags []string) string {
+	var scope []string
+	for _, tag := range tags {
+		tag = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(tag)), "#")
+		if strings.HasPrefix(tag, "scope:") {
+			scope = append(scope, strconv.Quote(tag))
+		}
+	}
+	sort.Strings(scope)
+	return strings.Join(dedupSlice(scope), "")
 }
 
 func hygieneIDSet(ids []string) map[string]bool {

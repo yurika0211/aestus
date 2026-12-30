@@ -103,7 +103,7 @@ func (s *Store) Remember(ctx context.Context, request RememberRequest) (Remember
 		return RememberResult{}, fmt.Errorf("invalid write mode %q", mode)
 	}
 	proposed := Entry{
-		Content: request.Content, Category: request.Category, Tier: request.Tier,
+		Resources: opts.Resources, Content: request.Content, Category: request.Category, Tier: request.Tier,
 		Importance: request.Importance, Tags: opts.Tags, StateKey: opts.StateKey, StateValue: opts.StateValue,
 		Status: opts.Status, ValidFrom: opts.ValidFrom, ValidUntil: opts.ValidUntil, ExpiresAt: opts.ExpiresAt,
 		Links: opts.Links, Aliases: opts.Aliases, Confidence: opts.Confidence, RoutePolicies: opts.RoutePolicies,
@@ -173,18 +173,20 @@ func (s *Store) Remember(ctx context.Context, request RememberRequest) (Remember
 			continue
 		}
 		if entry := s.entries[id]; entry != nil && entry.Status != "superseded" {
+			s.stageLocked(id)
 			entry.Status = "superseded"
 			result.Superseded = append(result.Superseded, id)
 		}
 	}
-	if err := s.persist(); err != nil {
+	if err := s.persist(saved.ID); err != nil {
 		return RememberResult{}, fmt.Errorf("persist memory (commit may be partial; do not automatically retry): %w", err)
 	}
 	result.Path = s.entries[saved.ID].Path
 	return result, nil
 }
 
-// Recall checks cancellation before work and after the synchronous search.
+// Recall checks cancellation during filtering, before committing access stats,
+// and after the synchronous search.
 // It cannot interrupt a filesystem operation or a custom reranker in progress.
 func (s *Store) Recall(ctx context.Context, request RecallRequest) ([]SearchResult, error) {
 	if err := ctx.Err(); err != nil {
@@ -193,7 +195,7 @@ func (s *Store) Recall(ctx context.Context, request RecallRequest) ([]SearchResu
 	if s == nil {
 		return nil, ErrStoreUnavailable
 	}
-	results := s.SearchWithOptions(request.Query, request.Options)
+	results := s.searchWithContext(ctx, request.Query, request.Options)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

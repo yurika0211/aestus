@@ -207,8 +207,14 @@ func TestShortTermBufferGetContextReturnsMessages(t *testing.T) {
 
 	ctx := buf.GetContext()
 
-	// 验证返回类型
-	var _ []Message = ctx
+	if len(ctx) != 2 || ctx[0] != (Message{Role: "user", Content: "hello"}) || ctx[1] != (Message{Role: "assistant", Content: "hi"}) {
+		t.Fatalf("unexpected context: %#v", ctx)
+	}
+	ctx[0].Content = "changed"
+	again := buf.GetContext()
+	if len(again) != 2 || again[0].Content != "hello" {
+		t.Fatalf("caller mutation changed the buffer: %#v", again)
+	}
 }
 
 func TestShortTermBufferString(t *testing.T) {

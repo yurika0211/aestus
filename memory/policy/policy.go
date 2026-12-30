@@ -224,21 +224,47 @@ func routePolicyMatches(match RoutePolicyMatch, query string, entries []note.Ent
 	return true
 }
 
+// MatchingEvidence returns the already recalled rules and state records
+// that satisfy a policy. Keep this check side-effect free: rendering tools
+// belongs to Apply, after the caller has finalized the visible results.
+func MatchingEvidence(query string, entries []note.Entry) map[string]bool {
+	var keep map[string]bool
+	for _, e := range entries {
+		for _, rule := range e.RoutePolicies {
+			if !routePolicyMatches(rule.Match, query, entries) {
+				continue
+			}
+			if keep == nil {
+				keep = make(map[string]bool)
+			}
+			keep[e.ID] = true
+			for _, state := range rule.Match.States {
+				for _, candidate := range entries {
+					if matchesState(candidate, state) {
+						keep[candidate.ID] = true
+					}
+				}
+			}
+		}
+	}
+	return keep
+}
+
 func routeStateMatches(entries []note.Entry, match RouteStateMatch) bool {
 	for _, entry := range entries {
-		if !strings.EqualFold(strings.TrimSpace(entry.StateKey), strings.TrimSpace(match.Key)) {
-			continue
+		if matchesState(entry, match) {
+			return true
 		}
-		value := strings.TrimSpace(entry.StateValue)
-		if len(match.Values) > 0 && !stringInFold(value, match.Values) {
-			continue
-		}
-		if stringInFold(value, match.NotValues) {
-			continue
-		}
-		return true
 	}
 	return false
+}
+
+func matchesState(entry note.Entry, match RouteStateMatch) bool {
+	if !strings.EqualFold(strings.TrimSpace(entry.StateKey), strings.TrimSpace(match.Key)) {
+		return false
+	}
+	value := strings.TrimSpace(entry.StateValue)
+	return (len(match.Values) == 0 || stringInFold(value, match.Values)) && !stringInFold(value, match.NotValues)
 }
 
 func renderRouteToolRequirement(requirement RouteToolRequirement, variables map[string]string) RouteToolRequirement {

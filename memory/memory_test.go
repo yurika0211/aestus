@@ -1224,9 +1224,14 @@ func TestDedupExisting(t *testing.T) {
 			CreatedAt:  time.Now(),
 			AccessedAt: time.Now(),
 		}
+		s.stageLocked(entry.ID)
 		s.entries[entry.ID] = entry
 	}
+	err = s.persist()
 	s.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if s.Count() != 10 {
 		t.Fatalf("expected 10 before dedup, got %d", s.Count())

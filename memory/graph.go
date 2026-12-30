@@ -3,6 +3,7 @@ package memory
 
 import (
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -51,27 +52,64 @@ func graphAliasesForEntry(e *Entry) []string {
 
 func (s *Store) rebuildGraphLocked() {
 	graph := newGraphIndex()
-	for id, entry := range s.entries {
-		links := normalizeMemoryLinks(append(entry.Links, extractWikiLinks(entry.Content)...))
-		graph.Forward[id] = links
-		for _, link := range links {
-			for _, key := range graphKeysForLink(link) {
-				graph.Backlinks[key] = append(graph.Backlinks[key], id)
-			}
-		}
-		for _, alias := range graphAliasesForEntry(entry) {
-			key := graphKey(alias)
-			if key != "" {
-				graph.Names[key] = append(graph.Names[key], id)
-			}
-		}
-		for _, tag := range entry.Tags {
-			tag = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(tag)), "#")
-			if tag == "" {
-				continue
-			}
-			graph.Tags[tag] = append(graph.Tags[tag], id)
-		}
+	for _, id := range sortedMemoryEntryIDs(s.entries) {
+		graph.index(s.entries[id], true)
 	}
 	s.graph = graph
+}
+
+// Keep posting lists in ID order so the result is independent of change
+// history. Distinct links can contribute the same basename.
+func posting(index map[string][]string, key, id string, add bool) {
+	ids := index[key]
+	pos, found := slices.BinarySearch(ids, id)
+	if add {
+		index[key] = slices.Insert(ids, pos, id)
+	} else if found {
+		ids = slices.Delete(ids, pos, pos+1)
+		if len(ids) == 0 {
+			delete(index, key)
+		} else {
+			index[key] = ids
+		}
+	}
+}
+
+func (g *GraphIndex) index(e *Entry, add bool) {
+	if e == nil {
+		return
+	}
+	id := e.ID
+	links := g.Forward[id]
+	if add {
+		links = normalizeMemoryLinks(append(slices.Clone(e.Links), extractWikiLinks(e.Content)...))
+		g.Forward[id] = links
+	} else {
+		delete(g.Forward, id)
+	}
+	for _, link := range links {
+		for _, key := range graphKeysForLink(link) {
+			posting(g.Backlinks, key, id, add)
+		}
+	}
+	for _, alias := range graphAliasesForEntry(e) {
+		if key := graphKey(alias); key != "" {
+			posting(g.Names, key, id, add)
+		}
+	}
+	for _, tag := range e.Tags {
+		if key := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(tag)), "#"); key != "" {
+			posting(g.Tags, key, id, add)
+		}
+	}
+}
+
+func (g *GraphIndex) update(old, next *Entry) {
+	if old != nil && next != nil && old.Path == next.Path && old.Content == next.Content &&
+		old.BlockID == next.BlockID && slices.Equal(old.Tags, next.Tags) &&
+		slices.Equal(old.Links, next.Links) && slices.Equal(old.Aliases, next.Aliases) {
+		return
+	}
+	g.index(old, false)
+	g.index(next, true)
 }

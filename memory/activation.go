@@ -1,10 +1,13 @@
 package memory
 
 import (
+	"context"
 	"math"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/yurika0211/aestus/memory/policy"
 )
 
 // ActivationOptions controls memory activation. The zero value is useful for
@@ -151,55 +154,52 @@ func normalizeActivationOptions(opts ActivationOptions) ActivationOptions {
 // Activate computes query activation over active memories. It is the shared
 // scoring core for Search, SearchParallel, and future explain/debug paths.
 func (s *Store) Activate(query string, opts ActivationOptions) []ActivationScore {
+	return s.activateWithContext(context.Background(), query, opts)
+}
+
+func (s *Store) activateWithContext(ctx context.Context, query string, opts ActivationOptions) []ActivationScore {
 	if s == nil {
 		return nil
 	}
 	opts = normalizeActivationOptions(opts)
 	query = strings.TrimSpace(query)
 	queryLower := strings.ToLower(query)
-	queryTerms := extractQueryTerms(queryLower)
+	queryTerms := activationQueryTerms(queryLower)
 	now := time.Now()
 
-	if !opts.UpdateAccessStats {
-		s.mu.RLock()
-		activated := s.activateLocked(queryLower, queryTerms, now, opts)
-		reranker := s.activationReranker
-		s.mu.RUnlock()
-		if len(activated) == 0 {
-			return []ActivationScore{}
-		}
-		activated = applyActivationReranker(reranker, query, activated, now)
-		sortActivationScores(activated)
-		recordActivationEvent(reranker, query, activated, now)
-		return activated
-	}
-
-	s.mu.Lock()
-	activated := s.activateLocked(queryLower, queryTerms, now, opts)
-	if len(activated) == 0 {
-		s.mu.Unlock()
+	// Ranking reads the same snapshot regardless of the caller's accounting
+	// policy. Only the short access-counter commit needs exclusive access.
+	s.mu.RLock()
+	activated := s.activateLocked(ctx, queryLower, queryTerms, now, opts)
+	reranker := s.activationReranker
+	s.mu.RUnlock()
+	if len(activated) == 0 || ctx.Err() != nil {
 		return []ActivationScore{}
 	}
-	reranker := s.activationReranker
-	s.mu.Unlock()
-
 	activated = applyActivationReranker(reranker, query, activated, now)
-
 	sortActivationScores(activated)
+	if ctx.Err() != nil {
+		return nil
+	}
 	recordActivationEvent(reranker, query, activated, now)
 
 	if opts.UpdateAccessStats {
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		// Cancellation during a filter, reranker or lock wait must not dirty
+		// Markdown. Once admitted, apply the whole batch under this lock.
+		if ctx.Err() != nil {
+			return nil
+		}
 		for _, score := range activated {
 			entry := s.entries[score.EntryID]
 			if entry == nil || !entryIsActive(entry, now) {
 				continue
 			}
+			s.accessDirty[entry.ID] = true
 			entry.AccessCount++
 			entry.AccessedAt = now
 		}
-		_ = s.persist()
 	}
 
 	return activated
@@ -235,14 +235,20 @@ func activationScoresToEntries(scores []ActivationScore) []Entry {
 	return entries
 }
 
-func (s *Store) activateLocked(queryLower string, queryTerms []string, now time.Time, opts ActivationOptions) []ActivationScore {
+func (s *Store) activateLocked(ctx context.Context, queryLower string, queryTerms []string, now time.Time, opts ActivationOptions) []ActivationScore {
 	// Resolve states over the entire visible set before top-K, so a stale
 	// lexical hit cannot displace the current version or influence graph spread.
 	visible := make([]Entry, 0, len(s.entries))
 	for _, entry := range s.entries {
+		if ctx.Err() != nil {
+			return nil
+		}
 		if entryIsActive(entry, now) && (opts.EntryFilter == nil || opts.EntryFilter(*entry)) {
 			visible = append(visible, *entry)
 		}
+	}
+	if ctx.Err() != nil {
+		return nil
 	}
 	active, _, _ := resolveActiveTemporalEntries(visible)
 	view := &Store{entries: make(map[string]*Entry, len(active)), graph: s.graph}
@@ -266,6 +272,12 @@ func (s *Store) activateCandidatesLocked(queryLower string, queryTerms []string,
 		graphSeeds = make([]string, 0, min(opts.MaxGraphSeeds, 16))
 	}
 
+	gate := activationGate{inferred: make(map[string][]string)}
+	origins := expansionGroups(queryLower)
+	var scope conceptScope
+	delivery := asksAboutDelivery(queryLower)
+	var fallback string
+	var deliveries int
 	for id, e := range s.entries {
 		if !entryIsActive(e, now) {
 			continue
@@ -273,7 +285,15 @@ func (s *Store) activateCandidatesLocked(queryLower string, queryTerms []string,
 		if isConceptEntry(e) {
 			continue
 		}
-		components := matchActivation(e, queryLower, queryTerms)
+		evidence := activationEvidence{conceptEvidence: conceptEvidence{query: queryLower, origins: origins}}
+		components := matchActivationEvidence(e, queryLower, queryTerms, &evidence)
+		if delivery && deliveryEvidence(e.Content) {
+			deliveries++
+			if components.MatchScore() == 0 && deliveries == 1 {
+				fallback = id
+				components.Aliases = 0.16
+			}
+		}
 		matchScore := components.MatchScore()
 		if matchScore <= 0 {
 			continue
@@ -290,24 +310,63 @@ func (s *Store) activateCandidatesLocked(queryLower string, queryTerms []string,
 			Components:  components,
 			DirectScore: total,
 		}
-		if collectGraphSeeds {
-			graphSeeds = insertActivationSeed(graphSeeds, id, scores, opts.MaxGraphSeeds)
+		gate.observe(id, queryLower, evidence, components)
+		scope.consider(e, evidence)
+	}
+	// An unqualified lexical association cannot choose between shipments.
+	if deliveries > 1 && fallback != "" {
+		delete(scores, fallback)
+	}
+	rejected := gate.reject(len(queryTerms), len(s.entries))
+	// A partial direct hit must not seed a walk. Set aside typed evidence
+	// until the walk has had a chance to reach the other side of a rule.
+	var pending map[string]*ActivationScore
+	for id := range rejected {
+		score := scores[id]
+		if score != nil && (len(score.Entry.RoutePolicies) > 0 || score.Entry.StateKey != "") {
+			if pending == nil {
+				pending = make(map[string]*ActivationScore)
+			}
+			pending[id] = score
+		}
+		delete(scores, id)
+	}
+	// One expansion family repeated in several fields is background when
+	// another visible note already connects it to the rest of the query.
+	// Remove it as a seed. Explicit edges can still use it as a bridge.
+	for id := range scope.background {
+		if scope.isBackground(id) {
+			delete(scores, id)
 		}
 	}
-
-	if len(scores) == 0 {
+	if len(scores) == 0 && len(pending) == 0 {
 		return nil
 	}
 	if collectGraphSeeds {
-		s.spreadActivationGraphLocked(scores, graphSeeds, now, opts)
+		for id := range scores {
+			// Do not seed a graph from an inferred association.
+			if id == fallback || rejected[id] {
+				continue
+			}
+			graphSeeds = insertActivationSeed(graphSeeds, id, scores, opts.MaxGraphSeeds)
+		}
+		s.spreadActivationGraphLocked(scores, graphSeeds, now, opts, rejected)
 	}
 
+	if len(pending) > 0 {
+		restorePolicyEvidence(queryLower, scores, pending)
+	}
 	outLimit := len(scores)
 	if opts.Limit > 0 && opts.Limit < outLimit {
 		outLimit = opts.Limit
 	}
 	out := make([]ActivationScore, 0, outLimit)
 	for id, score := range scores {
+		// A heading or block points to concrete evidence. A bare association
+		// is not an independent match. Do this before top-K and access writes.
+		if scope.isBackground(id) && len(score.Excerpts) == 0 && !s.hasInlineReference(score) {
+			continue
+		}
 		entry := s.entries[id]
 		if !entryIsActive(entry, now) {
 			continue
@@ -320,6 +379,33 @@ func (s *Store) activateCandidatesLocked(queryLower string, queryTerms []string,
 		out = append(out, *score)
 	}
 	return out
+}
+
+// Evaluate active, visible direct hits together with evidence reached by the
+// bounded walk. A pending hit reached independently retains its graph paths.
+func restorePolicyEvidence(query string, scores, pending map[string]*ActivationScore) {
+	var candidates []Entry
+	for id, score := range scores {
+		if pending[id] == nil && (len(score.Entry.RoutePolicies) > 0 || score.Entry.StateKey != "") {
+			candidates = append(candidates, score.Entry)
+		}
+	}
+	for _, score := range pending {
+		candidates = append(candidates, score.Entry)
+	}
+	for id := range policy.MatchingEvidence(query, candidates) {
+		direct := pending[id]
+		if direct == nil {
+			continue
+		}
+		if linked := scores[id]; linked != nil {
+			direct.Components.GraphBoost = linked.Components.GraphBoost
+			direct.Score += linked.Components.GraphBoost
+			direct.Paths = linked.Paths
+			direct.Excerpts = linked.Excerpts
+		}
+		scores[id] = direct
+	}
 }
 
 func sortActivationScores(scores []ActivationScore) {
@@ -353,9 +439,18 @@ func insertActivationResult(results []ActivationScore, candidate ActivationScore
 
 func activationScoreBetter(left, right ActivationScore) bool {
 	if left.Score == right.Score {
-		return left.Entry.CreatedAt.After(right.Entry.CreatedAt)
+		return activationTieBetter(&left, &right)
 	}
 	return left.Score > right.Score
+}
+
+// Imported notes may share timestamps. Resolve ties before either top-K
+// truncation so map traversal cannot decide which note gets expanded.
+func activationTieBetter(left, right *ActivationScore) bool {
+	if left.Entry.CreatedAt.Equal(right.Entry.CreatedAt) {
+		return left.EntryID < right.EntryID
+	}
+	return left.Entry.CreatedAt.After(right.Entry.CreatedAt)
 }
 
 func insertActivationSeed(seeds []string, candidate string, scores map[string]*ActivationScore, limit int) []string {
@@ -391,12 +486,82 @@ func activationSeedBetter(leftID, rightID string, scores map[string]*ActivationS
 		return true
 	}
 	if left.DirectScore == right.DirectScore {
-		return left.Entry.CreatedAt.After(right.Entry.CreatedAt)
+		return activationTieBetter(left, right)
 	}
 	return left.DirectScore > right.DirectScore
 }
 
+// Count distinct terms, so a token repeated in body, aliases and tags
+// cannot masquerade as three independent pieces of evidence.
+type activationEvidence struct {
+	conceptEvidence
+	bodyGroups     int
+	literalPhrase  bool
+	full, multiple bool
+	first          string
+}
+
+func (e *activationEvidence) hit(term string) {
+	e.observe(term)
+	if e.first == "" {
+		e.first = term
+	} else if term != e.first {
+		e.multiple = true
+	}
+}
+
+type activationGate struct {
+	phrase, multi bool
+	partial       []string
+	inferred      map[string][]string
+}
+
+func (g *activationGate) observe(id, query string, e activationEvidence, c ActivationComponents) {
+	switch {
+	case e.full:
+		g.phrase = true
+	case e.multiple:
+		g.multi = true
+	case e.first != "" && !containsQueryText(query, e.first):
+		if c.Tags+c.Aliases+c.Links == 0 {
+			g.inferred[e.first] = append(g.inferred[e.first], id)
+		}
+	default:
+		g.partial = append(g.partial, id)
+	}
+}
+
+// Compare only visible matches, before importance, access or graph bonuses
+// can turn one shared token into a top seed. A single inferred word needs
+// corroboration if it alone matches at least three notes and 10% of the
+// corpus. Keep sparse and single-word queries usable without a strong hit.
+func (g *activationGate) reject(terms, visible int) map[string]bool {
+	var ids []string
+	if g.phrase && terms > 1 {
+		ids = g.partial
+	}
+	if g.multi || g.phrase {
+		for _, hits := range g.inferred {
+			if len(hits) >= 3 && len(hits)*10 >= visible {
+				ids = append(ids, hits...)
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	rejected := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		rejected[id] = true
+	}
+	return rejected
+}
+
 func matchActivation(e *Entry, queryLower string, queryTerms []string) ActivationComponents {
+	return matchActivationEvidence(e, queryLower, queryTerms, &activationEvidence{})
+}
+
+func matchActivationEvidence(e *Entry, queryLower string, queryTerms []string, evidence *activationEvidence) ActivationComponents {
 	if e == nil {
 		return ActivationComponents{}
 	}
@@ -404,13 +569,16 @@ func matchActivation(e *Entry, queryLower string, queryTerms []string) Activatio
 	categoryLower := strings.ToLower(e.Category)
 	components := ActivationComponents{}
 
-	if queryLower != "" && strings.Contains(contentLower, queryLower) {
+	// A one-byte literal is a supported substring search, not a generated term.
+	if queryLower != "" && (containsQueryText(contentLower, queryLower) || len(queryLower) == 1 && strings.Contains(contentLower, queryLower)) {
+		evidence.full = true
 		components.Lexical = 1.0
 		if contentLower == queryLower {
 			components.Lexical = 2.0
 		}
 	}
-	if queryLower != "" && strings.Contains(categoryLower, queryLower) {
+	if queryLower != "" && containsQueryText(categoryLower, queryLower) {
+		evidence.full = true
 		components.Category += 0.5
 	}
 
@@ -419,54 +587,70 @@ func matchActivation(e *Entry, queryLower string, queryTerms []string) Activatio
 		if term == "" {
 			continue
 		}
-		if strings.Contains(contentLower, term) {
+		if containsQueryText(contentLower, term) {
 			components.Lexical += 0.22
 			termHits++
+			evidence.hit(term)
 			continue
 		}
-		if strings.Contains(categoryLower, term) {
+		if containsQueryText(categoryLower, term) {
 			components.Category += 0.12
 			termHits++
+			evidence.hit(term)
 		}
 	}
+	evidence.bodyGroups = len(evidence.matched)
+	// An exact phrase with two distinct content terms is also an anchor
+	// (a modifier and its subject), even when only one word has aliases.
+	evidence.literalPhrase = evidence.full && evidence.multiple && components.Lexical >= 1 && len(strings.Fields(queryLower)) > 1
 	if termHits >= 2 {
 		components.Lexical += 0.25
 	}
 
 	for _, tag := range e.Tags {
 		tagLower := strings.ToLower(tag)
-		if queryLower != "" && strings.Contains(tagLower, queryLower) {
+		if queryLower != "" && containsQueryText(tagLower, queryLower) {
+			evidence.full = true
 			components.Tags += 0.3
 			break
 		}
 		for _, term := range queryTerms {
-			if strings.Contains(tagLower, term) {
+			if containsQueryText(tagLower, term) {
+				evidence.hit(term)
 				components.Tags += 0.12
 				break
 			}
 		}
 	}
 	for _, alias := range e.Aliases {
-		aliasLower := strings.ToLower(alias)
-		if queryLower != "" && (strings.Contains(aliasLower, queryLower) || strings.Contains(queryLower, aliasLower)) {
+		aliasLower := strings.TrimSpace(strings.ToLower(alias))
+		full := containsQueryText(aliasLower, queryLower)
+		if full || containsQueryText(queryLower, aliasLower) {
+			evidence.full = evidence.full || full
+			evidence.hit(aliasLower)
 			components.Aliases += 0.5
 			break
 		}
 		for _, term := range queryTerms {
-			if strings.Contains(aliasLower, term) || strings.Contains(term, aliasLower) {
+			if containsQueryText(aliasLower, term) || containsQueryText(term, aliasLower) {
+				evidence.hit(term)
 				components.Aliases += 0.16
 				break
 			}
 		}
 	}
 	for _, link := range e.Links {
-		linkLower := strings.ToLower(link)
-		if queryLower != "" && (strings.Contains(linkLower, queryLower) || strings.Contains(queryLower, linkLower)) {
+		linkLower := strings.TrimSpace(strings.ToLower(link))
+		full := containsQueryText(linkLower, queryLower)
+		if full || containsQueryText(queryLower, linkLower) {
+			evidence.full = evidence.full || full
+			evidence.hit(linkLower)
 			components.Links += 0.6
 			break
 		}
 		for _, term := range queryTerms {
-			if strings.Contains(linkLower, term) || strings.Contains(term, linkLower) {
+			if containsQueryText(linkLower, term) || containsQueryText(term, linkLower) {
+				evidence.hit(term)
 				components.Links += 0.18
 				break
 			}
@@ -490,7 +674,7 @@ func tierActivationMultiplier(t Tier) float64 {
 // up to opts.MaxGraphDepth hops. A node is expanded at most once (first time
 // it is reached), matching the visited-set BFS used by the standalone
 // knowledge-graph activation engine in internal/rag/graph_activation.go.
-func (s *Store) spreadActivationGraphLocked(scores map[string]*ActivationScore, seeds []string, now time.Time, opts ActivationOptions) {
+func (s *Store) spreadActivationGraphLocked(scores map[string]*ActivationScore, seeds []string, now time.Time, opts ActivationOptions, rejected map[string]bool) {
 	visited := make(map[string]int, len(seeds)*4)
 	queue := make([]string, 0, len(seeds))
 	for _, id := range seeds {
@@ -515,7 +699,7 @@ func (s *Store) spreadActivationGraphLocked(scores map[string]*ActivationScore, 
 		if source == nil {
 			continue
 		}
-		for _, targetID := range s.spreadActivationFromLocked(scores, source, id, depth+1, now, opts) {
+		for _, targetID := range s.spreadActivationFromLocked(scores, source, id, depth+1, now, opts, rejected) {
 			if _, seen := visited[targetID]; seen {
 				continue
 			}
@@ -528,7 +712,7 @@ func (s *Store) spreadActivationGraphLocked(scores map[string]*ActivationScore, 
 // spreadActivationFromLocked applies one hop of boost from id to its graph
 // neighbors at the given depth, and returns the distinct neighbor IDs touched
 // so the BFS caller can continue expanding from them.
-func (s *Store) spreadActivationFromLocked(scores map[string]*ActivationScore, source *ActivationScore, id string, depth int, now time.Time, opts ActivationOptions) []string {
+func (s *Store) spreadActivationFromLocked(scores map[string]*ActivationScore, source *ActivationScore, id string, depth int, now time.Time, opts ActivationOptions, rejected map[string]bool) []string {
 	entry := s.entries[id]
 	if !entryIsActive(entry, now) {
 		return nil
@@ -576,6 +760,10 @@ func (s *Store) spreadActivationFromLocked(scores map[string]*ActivationScore, s
 	for _, tag := range entry.Tags {
 		key := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(tag)), "#")
 		for _, targetID := range s.graph.Tags[key] {
+			// Keep explicit links, but don't reintroduce rejected matches by tag.
+			if rejected[targetID] {
+				continue
+			}
 			s.addActivationBoostLocked(scores, source, targetID, id, "shared_tag", tag, 0.18, depth, now, opts, false)
 			visit(targetID)
 		}

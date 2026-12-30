@@ -150,3 +150,54 @@ func TestHygieneDetectsStateConflict(t *testing.T) {
 		t.Fatalf("expected state_conflict finding: %+v", report.Findings)
 	}
 }
+
+func TestHygieneFlagsInvalidStatusEvenWhenInactive(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	if err := store.SaveWithTier("函数式编程入门指南", "knowledge", TierMedium, 0.8); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	for _, e := range store.entries {
+		e.Status = "已整理"
+	}
+
+	report := store.AuditHygiene(HygieneOptions{MinSeverity: "high"})
+	var ids []string
+	for _, f := range report.Findings {
+		if f.Reason == "invalid_status" {
+			ids = append(ids, f.ID)
+		}
+	}
+	if len(ids) != 1 {
+		t.Fatalf("invalid_status findings = %v, want exactly one; all=%+v", ids, report.Findings)
+	}
+}
+
+func TestHygieneFlagsStaleVersionSnapshot(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	if err := store.SaveWithTier("LuckyAgent 最新正式 tag 为 v1.5.12（commit 2b6b9da，PR #97 merge）", "project", TierLong, 0.8); err != nil {
+		t.Fatalf("save snapshot: %v", err)
+	}
+	if err := store.SaveWithTier("用户每天都会刷 LeetCode。", "profile", TierLong, 0.7); err != nil {
+		t.Fatalf("save short stable fact: %v", err)
+	}
+	if err := store.SaveWithOptions("LuckyAgent 最新正式 tag 为 v1.5.17（merge commit 9c00074）", "project", TierLong, 0.8, SaveOptions{StateKey: "luckyagent.latest_tag", StateValue: "v1.5.17"}); err != nil {
+		t.Fatalf("save stateful snapshot: %v", err)
+	}
+
+	report := store.AuditHygiene(HygieneOptions{MinSeverity: "medium"})
+	var flagged []string
+	for _, f := range report.Findings {
+		if f.Reason == "stale_snapshot" {
+			flagged = append(flagged, f.Preview)
+		}
+	}
+	if len(flagged) != 1 || !strings.Contains(flagged[0], "v1.5.12") {
+		t.Fatalf("stale_snapshot findings = %v, want exactly the stateless v1.5.12 snapshot; all=%+v", flagged, report.Findings)
+	}
+}

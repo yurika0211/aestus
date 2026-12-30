@@ -5,11 +5,14 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 
@@ -43,6 +46,8 @@ type MidTermStore struct {
 	mu           sync.RWMutex
 	summaries    map[string]*SessionSummary // key: session ID
 	paths        map[string]string          // key: session ID, value: relative note path
+	revisions    map[string]notemd.Revision
+	duplicates   map[string]bool
 	dir          string
 	maxSummaries int // 最大摘要数量（默认 100）
 }
@@ -58,12 +63,13 @@ func NewMidTermStore(dir string, maxSummaries int) (*MidTermStore, error) {
 	s := &MidTermStore{
 		summaries:    make(map[string]*SessionSummary),
 		paths:        make(map[string]string),
+		revisions:    make(map[string]notemd.Revision),
+		duplicates:   make(map[string]bool),
 		dir:          dir,
 		maxSummaries: maxSummaries,
 	}
 	if err := s.load(); err != nil {
-		// 加载失败不阻塞，使用空 store
-		fmt.Printf("[midterm] warning: failed to load: %v\n", err)
+		return nil, err
 	}
 	return s, nil
 }
@@ -73,9 +79,11 @@ func (s *MidTermStore) SaveSessionSummary(summary *SessionSummary) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if summary.SessionID == "" {
+	if summary == nil || strings.TrimSpace(summary.SessionID) == "" {
 		return fmt.Errorf("session_id is required")
 	}
+	candidate := *summary
+	summary = &candidate
 	normalizeSessionSummaryForSave(summary)
 	if strings.TrimSpace(summary.RawSummary) == "" &&
 		len(summary.Topics) == 0 &&
@@ -86,19 +94,41 @@ func (s *MidTermStore) SaveSessionSummary(summary *SessionSummary) error {
 	}
 
 	// 如果已存在同 ID，合并
-	if existing, ok := s.summaries[summary.SessionID]; ok {
-		s.mergeSummary(existing, summary)
-		normalizeSessionSummaryForSave(existing)
-	} else {
-		s.summaries[summary.SessionID] = summary
+	id := summary.SessionID
+	if s.duplicates[id] {
+		return fmt.Errorf("duplicate session ID %s", id)
 	}
-
-	// 超过最大数量时，删除最旧的
+	if existing := s.summaries[id]; existing != nil {
+		merged := *existing
+		s.mergeSummary(&merged, summary)
+		normalizeSessionSummaryForSave(&merged)
+		summary = &merged
+	}
+	if summary.CreatedAt.IsZero() {
+		summary.CreatedAt = time.Now()
+	}
+	rel := s.paths[id]
+	if rel == "" {
+		rel = uniqueSessionNotePath(s.dir, summary, nil, "")
+	}
+	path := filepath.Join(s.dir, rel)
+	body := []byte(renderSessionSummaryNote(summary))
+	rev := notemd.Digest(body)
+	if rev != s.revisions[id] {
+		if err := s.revisions[id].Write(path, body); err != nil {
+			return fmt.Errorf("write session note %s: %w", path, err)
+		}
+	} else if err := rev.Check(path); err != nil {
+		return err
+	}
+	s.summaries[id] = summary
+	s.paths[id] = rel
+	s.revisions[id] = rev
+	// Never evict the previous summary until its replacement is durable.
 	if len(s.summaries) > s.maxSummaries {
-		s.evictOldest()
+		return s.evictOldest()
 	}
-
-	return s.persist()
+	return nil
 }
 
 // mergeSummary 合并摘要（保留更丰富的信息）
@@ -139,6 +169,48 @@ func mergeStringSlices(a, b []string) []string {
 	return result
 }
 
+// Older versions saved the generated count and question echo even when
+// nobody answered. Match only the single-line format emitted by
+// generateRawSummary. Keep annotated notes and structured outcomes.
+const (
+	legacyPromptRunes = 80
+	legacyPromptCount = 3
+)
+
+var unansweredTemplate = regexp.MustCompile(`^Session with ([0-9]+) user messages and 0 assistant responses\.(?: User asked about: ([^\r\n]*)\.)?$`)
+var inlineSentence = regexp.MustCompile(`[。！？]|[.!?][[:space:]\p{Z}\p{Lu}\p{Han}]`)
+
+func (sm *SessionSummary) unansweredTemplateOnly() bool {
+	if len(sm.KeyDecisions) > 0 || len(sm.OpenQuestions) > 0 || strings.TrimSpace(sm.CodeContext) != "" {
+		return false
+	}
+	m := unansweredTemplate.FindStringSubmatch(strings.TrimSpace(sm.RawSummary))
+	if m == nil {
+		return false
+	}
+	if m[2] == "" {
+		return true
+	}
+	count, err := strconv.Atoi(m[1])
+	parts := strings.Split(m[2], "; ")
+	if err != nil || len(parts) != min(count, legacyPromptCount) {
+		return false
+	}
+	// Old summaries have no provenance marker. A second sentence might
+	// be a manual conclusion. Keep ambiguous notes searchable. Dotted
+	// versions, final punctuation and the generator's ellipsis are allowed.
+	for _, part := range parts {
+		n := utf8.RuneCountInString(part)
+		if n > legacyPromptRunes && !(n == legacyPromptRunes+3 && strings.HasSuffix(part, "...")) {
+			return false
+		}
+		if inlineSentence.MatchString(strings.TrimRight(part, ".!?。！？")) {
+			return false
+		}
+	}
+	return true
+}
+
 // SearchSummaries 关键词+时间衰减混合检索
 func (s *MidTermStore) SearchSummaries(query string, topK int) []SessionSummary {
 	s.mu.RLock()
@@ -160,6 +232,11 @@ func (s *MidTermStore) SearchSummaries(query string, topK int) []SessionSummary 
 	var scored []scoredSummary
 
 	for _, sm := range s.summaries {
+		// Filter before top-K so a prompt echo cannot displace a conclusion.
+		// Leave the original Markdown available through Get and ListAll.
+		if sm.unansweredTemplateOnly() {
+			continue
+		}
 		score := s.computeSearchScore(sm, queryLower, queryWords, now)
 		if score > 0 {
 			scored = append(scored, scoredSummary{summary: *sm, score: score})
@@ -275,16 +352,13 @@ func (s *MidTermStore) ExpireOldSummaries(olderThan time.Duration) int {
 		}
 	}
 
+	removed := 0
 	for _, id := range toDelete {
-		s.removeSummaryFileLocked(id)
-		delete(s.summaries, id)
+		if err := s.removeSummaryFileLocked(id); err == nil {
+			removed++
+		}
 	}
-
-	if len(toDelete) > 0 {
-		s.persist()
-	}
-
-	return len(toDelete)
+	return removed
 }
 
 // Get 获取指定会话的摘要
@@ -332,13 +406,11 @@ func (s *MidTermStore) Delete(sessionID string) error {
 		return fmt.Errorf("summary not found: %s", sessionID)
 	}
 
-	s.removeSummaryFileLocked(sessionID)
-	delete(s.summaries, sessionID)
-	return s.persist()
+	return s.removeSummaryFileLocked(sessionID)
 }
 
 // evictOldest 驱逐最旧的摘要（调用方需持有锁）
-func (s *MidTermStore) evictOldest() {
+func (s *MidTermStore) evictOldest() error {
 	var oldestID string
 	var oldestTime time.Time
 
@@ -350,48 +422,7 @@ func (s *MidTermStore) evictOldest() {
 	}
 
 	if oldestID != "" {
-		s.removeSummaryFileLocked(oldestID)
-		delete(s.summaries, oldestID)
-	}
-}
-
-func (s *MidTermStore) persist() error {
-	if err := os.MkdirAll(s.dir, 0700); err != nil {
-		return fmt.Errorf("create midterm dir: %w", err)
-	}
-	ids := make([]string, 0, len(s.summaries))
-	for id := range s.summaries {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	usedPaths := make(map[string]string, len(ids))
-	for _, id := range ids {
-		if rel := filepath.ToSlash(strings.TrimSpace(s.paths[id])); rel != "" {
-			usedPaths[rel] = id
-		}
-	}
-	for _, id := range ids {
-		sm := s.summaries[id]
-		if sm == nil {
-			continue
-		}
-		normalizeSessionSummaryForSave(sm)
-		if sm.CreatedAt.IsZero() {
-			sm.CreatedAt = time.Now()
-		}
-		rel := filepath.ToSlash(strings.TrimSpace(s.paths[sm.SessionID]))
-		if rel == "" {
-			rel = uniqueSessionNotePath(s.dir, sm, usedPaths, "")
-			s.paths[sm.SessionID] = rel
-			usedPaths[rel] = sm.SessionID
-		}
-		path := filepath.Join(s.dir, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-			return fmt.Errorf("create session note dir: %w", err)
-		}
-		if err := os.WriteFile(path, []byte(renderSessionSummaryNote(sm)), 0600); err != nil {
-			return fmt.Errorf("write session note %s: %w", path, err)
-		}
+		return s.removeSummaryFileLocked(oldestID)
 	}
 	return nil
 }
@@ -426,21 +457,32 @@ func (s *MidTermStore) load() error {
 	}
 	return filepath.Walk(s.dir, func(path string, info os.FileInfo, err error) error {
 		if err != nil || info == nil {
-			return nil
+			return err
 		}
 		if info.IsDir() {
+			if info.Name() == ".lh-index" || info.Name() == ".obsidian" {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		if strings.ToLower(filepath.Ext(path)) != ".md" {
 			return nil
 		}
-		sm, ok, err := parseSessionSummaryNote(path, s.dir)
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		sm, ok, err := decodeSessionSummaryNote(raw)
 		if err != nil {
 			return fmt.Errorf("parse session note %s: %w", path, err)
 		}
 		if !ok {
 			return nil
 		}
+		if s.summaries[sm.SessionID] != nil {
+			s.duplicates[sm.SessionID] = true
+		}
+		s.revisions[sm.SessionID] = notemd.Digest(raw)
 		s.summaries[sm.SessionID] = sm
 		rel, err := filepath.Rel(s.dir, path)
 		if err != nil {
@@ -636,7 +678,14 @@ func renderSessionSummaryNote(sm *SessionSummary) string {
 	b.WriteString("# Session " + title + "\n\n")
 	b.WriteString("## Summary\n\n")
 	b.WriteString(strings.TrimSpace(sm.RawSummary))
-	b.WriteString("\n\n^session-" + sessionBlockID(sm.SessionID) + "\n")
+	b.WriteString("\n\n")
+	b.WriteString(sessionSummaryFooter(sm))
+	return b.String()
+}
+
+func sessionSummaryFooter(sm *SessionSummary) string {
+	var b strings.Builder
+	b.WriteString("^session-" + sessionBlockID(sm.SessionID) + "\n")
 	if len(sm.KeyDecisions) > 0 {
 		b.WriteString("\n## Key Decisions\n\n")
 		for _, item := range sm.KeyDecisions {
@@ -657,12 +706,28 @@ func renderSessionSummaryNote(sm *SessionSummary) string {
 	return b.String()
 }
 
-func parseSessionSummaryNote(path, root string) (*SessionSummary, bool, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, false, err
+// A user may append text below the block ID or put an H2 heading inside
+// the summary. Remove just the generated footer, not arbitrary sections.
+// A modified footer is not safe to discard: keep its text searchable.
+func sessionSummaryBody(body string, sm *SessionSummary) string {
+	lines := strings.Split(body, "\n")
+	for i, line := range lines {
+		if strings.TrimSpace(line) != "## Summary" {
+			continue
+		}
+		text := strings.Join(lines[i+1:], "\n")
+		footer := strings.TrimSuffix(sessionSummaryFooter(sm), "\n")
+		if head, tail, ok := strings.Cut(text, "\n"+footer); ok && (len(tail) == 0 || strings.HasPrefix(tail, "\n")) {
+			return head + tail
+		}
+		return text
 	}
-	fmRaw, body, ok := notemd.SplitFrontmatter(string(raw))
+	return notemd.BodyWithoutTitle(body)
+}
+
+func decodeSessionSummaryNote(raw []byte) (*SessionSummary, bool, error) {
+	// Normalize only the parser input. Revision checks still use the original bytes.
+	fmRaw, body, ok := notemd.SplitFrontmatter(strings.ReplaceAll(string(raw), "\r\n", "\n"))
 	if !ok {
 		return nil, false, nil
 	}
@@ -681,8 +746,8 @@ func parseSessionSummaryNote(path, root string) (*SessionSummary, bool, error) {
 		KeyDecisions:  fm.KeyDecisions,
 		OpenQuestions: fm.OpenQuestions,
 		CodeContext:   fm.CodeContext,
-		RawSummary:    strings.TrimSpace(notemd.BlockIDPattern.ReplaceAllString(notemd.Section(body, "Summary"), "")),
 	}
+	sm.RawSummary = strings.TrimSpace(notemd.BlockIDPattern.ReplaceAllString(sessionSummaryBody(body, sm), ""))
 	if sm.CreatedAt.IsZero() {
 		sm.CreatedAt = time.Now()
 	}
@@ -692,13 +757,21 @@ func parseSessionSummaryNote(path, root string) (*SessionSummary, bool, error) {
 	return sm, true, nil
 }
 
-func (s *MidTermStore) removeSummaryFileLocked(sessionID string) {
-	rel := s.paths[sessionID]
-	if rel == "" {
-		return
+func (s *MidTermStore) removeSummaryFileLocked(id string) error {
+	if s.duplicates[id] {
+		return fmt.Errorf("duplicate session ID %s", id)
 	}
-	_ = os.Remove(filepath.Join(s.dir, filepath.FromSlash(rel)))
-	delete(s.paths, sessionID)
+	path := filepath.Join(s.dir, s.paths[id])
+	if err := s.revisions[id].Check(path); err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil {
+		return err
+	}
+	delete(s.paths, id)
+	delete(s.revisions, id)
+	delete(s.summaries, id)
+	return nil
 }
 
 // GenerateSessionSummary 从对话消息生成结构化会话摘要
@@ -713,6 +786,18 @@ func GenerateSessionSummary(sessionID, userID string, messages []shortterm.Conve
 		OpenQuestions: extractOpenQuestions(messages),
 		CodeContext:   extractCodeContext(messages),
 		RawSummary:    generateRawSummary(messages),
+	}
+	// A topic inferred from a prompt alone is not a session outcome. Avoid
+	// overwriting an existing conclusion or evicting one at capacity. Return
+	// a usable envelope so callers can still supply an explicit summary.
+	if len(summary.KeyDecisions) == 0 && len(summary.OpenQuestions) == 0 && summary.CodeContext == "" {
+		for _, turn := range messages {
+			if turn.Role == "assistant" && strings.TrimSpace(turn.Content) != "" {
+				return summary
+			}
+		}
+		summary.Topics = nil
+		summary.RawSummary = ""
 	}
 	return summary
 }
@@ -856,7 +941,7 @@ func generateRawSummary(messages []shortterm.ConversationTurn) string {
 	for _, msg := range messages {
 		switch msg.Role {
 		case "user":
-			userParts = append(userParts, trimSummary(msg.Content, 80))
+			userParts = append(userParts, trimSummary(msg.Content, legacyPromptRunes))
 		case "assistant":
 			assistantParts = append(assistantParts, trimSummary(msg.Content, 80))
 		}
@@ -868,10 +953,7 @@ func generateRawSummary(messages []shortterm.ConversationTurn) string {
 
 	if len(userParts) > 0 {
 		sb.WriteString("User asked about: ")
-		limit := 3
-		if len(userParts) < limit {
-			limit = len(userParts)
-		}
+		limit := min(legacyPromptCount, len(userParts))
 		for i := 0; i < limit; i++ {
 			if i > 0 {
 				sb.WriteString("; ")

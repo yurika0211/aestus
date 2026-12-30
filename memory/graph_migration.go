@@ -2,7 +2,6 @@ package memory
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -62,6 +61,7 @@ func (s *Store) MigrateGraphMemory(opts GraphMigrationOptions) (GraphMigrationRe
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	defer s.rollbackLocked()
 
 	dirty := limitHygieneIssues(filterHygieneSeverity(s.hygieneIssuesLocked(HygieneOptions{
 		IncludeInactive: true,
@@ -123,6 +123,7 @@ func (s *Store) MigrateGraphMemory(opts GraphMigrationOptions) (GraphMigrationRe
 		}
 		report.WouldUpdateLinks++
 		if opts.Apply {
+			s.stageLocked(id)
 			conceptLinks = append(conceptLinks, plan.AddLinks...)
 			e.Links = normalizeMemoryLinks(append(e.Links, plan.AddLinks...))
 			e.Aliases = dedupSlice(append(e.Aliases, plan.AddAliases...))
@@ -154,24 +155,16 @@ func (s *Store) archiveEntryLocked(e *Entry, relArchivePath, reason string) erro
 	if e == nil {
 		return nil
 	}
-	oldRel := e.Path
-	if oldRel != "" {
-		oldPath := filepath.Join(s.dir, filepath.FromSlash(oldRel))
-		newPath := filepath.Join(s.dir, filepath.FromSlash(relArchivePath))
-		if err := os.MkdirAll(filepath.Dir(newPath), 0o700); err != nil {
-			return fmt.Errorf("create archive dir: %w", err)
-		}
-		if err := os.Rename(oldPath, newPath); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("archive memory %s: %w", e.ID, err)
-		}
+	if err := s.moveLocked(e, relArchivePath); err != nil {
+		return fmt.Errorf("archive memory %s: %w", e.ID, err)
 	}
-	e.Path = relArchivePath
+	s.stageLocked(e.ID)
 	e.Status = "archived"
 	e.Tags = mergeTags(e.Tags, []string{"hygiene", "dirty", "hygiene-" + reason})
 	if e.Confidence == 0 || e.Confidence > 0.25 {
 		e.Confidence = 0.25
 	}
-	s.paths[e.ID] = relArchivePath
+
 	return nil
 }
 

@@ -4,6 +4,8 @@ package note
 import (
 	"math"
 	"time"
+
+	"github.com/yurika0211/aestus/memory/resource"
 )
 
 // Tier is the retention class of one durable note.
@@ -30,29 +32,30 @@ func (t Tier) String() string {
 
 // Entry is one durable memory note.
 type Entry struct {
-	ID            string        `json:"id"`
-	Content       string        `json:"content"`
-	Category      string        `json:"category"`
-	Tier          Tier          `json:"tier"`
-	Importance    float64       `json:"importance"`
-	AccessCount   int           `json:"access_count"`
-	CreatedAt     time.Time     `json:"created_at"`
-	AccessedAt    time.Time     `json:"accessed_at"`
-	Tags          []string      `json:"tags,omitempty"`
-	SummaryOf     []string      `json:"summary_of,omitempty"`
-	ExpiresAt     *time.Time    `json:"expires_at,omitempty"`
-	Status        string        `json:"status,omitempty"`
-	ValidFrom     time.Time     `json:"valid_from,omitempty"`
-	ValidUntil    *time.Time    `json:"valid_until,omitempty"`
-	Links         []string      `json:"links,omitempty"`
-	Aliases       []string      `json:"aliases,omitempty"`
-	StateKey      string        `json:"state_key,omitempty"`
-	StateValue    string        `json:"state_value,omitempty"`
-	Confidence    float64       `json:"confidence,omitempty"`
-	Supersedes    []string      `json:"supersedes,omitempty"`
-	RoutePolicies []RoutePolicy `json:"route_policies,omitempty"`
-	BlockID       string        `json:"block_id,omitempty"`
-	Path          string        `json:"path,omitempty"`
+	ID            string         `json:"id"`
+	Resources     []resource.Ref `json:"resources,omitempty"`
+	Content       string         `json:"content"`
+	Category      string         `json:"category"`
+	Tier          Tier           `json:"tier"`
+	Importance    float64        `json:"importance"`
+	AccessCount   int            `json:"access_count"`
+	CreatedAt     time.Time      `json:"created_at"`
+	AccessedAt    time.Time      `json:"accessed_at"`
+	Tags          []string       `json:"tags,omitempty"`
+	SummaryOf     []string       `json:"summary_of,omitempty"`
+	ExpiresAt     *time.Time     `json:"expires_at,omitempty"`
+	Status        string         `json:"status,omitempty"`
+	ValidFrom     time.Time      `json:"valid_from,omitempty"`
+	ValidUntil    *time.Time     `json:"valid_until,omitempty"`
+	Links         []string       `json:"links,omitempty"`
+	Aliases       []string       `json:"aliases,omitempty"`
+	StateKey      string         `json:"state_key,omitempty"`
+	StateValue    string         `json:"state_value,omitempty"`
+	Confidence    float64        `json:"confidence,omitempty"`
+	Supersedes    []string       `json:"supersedes,omitempty"`
+	RoutePolicies []RoutePolicy  `json:"route_policies,omitempty"`
+	BlockID       string         `json:"block_id,omitempty"`
+	Path          string         `json:"path,omitempty"`
 }
 
 // Weight ranks a note by importance, age, and how often it has been recalled.
