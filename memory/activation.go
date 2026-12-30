@@ -318,23 +318,18 @@ func (s *Store) activateCandidatesLocked(queryLower string, queryTerms []string,
 		delete(scores, fallback)
 	}
 	rejected := gate.reject(len(queryTerms), len(s.entries))
-	// A stronger ordinary fact does not invalidate a matching policy or
-	// its state requirements. Only consider active, visible direct hits.
-	// Keep the weak matches out of graph seeds even when routing needs them.
-	if len(rejected) > 0 {
-		var candidates []Entry
-		for id := range scores {
-			e := s.entries[id]
-			if len(e.RoutePolicies) > 0 || e.StateKey != "" {
-				candidates = append(candidates, *e)
+	// A partial direct hit must not seed a walk. Set aside typed evidence
+	// until the walk has had a chance to reach the other side of a rule.
+	var pending map[string]*ActivationScore
+	for id := range rejected {
+		score := scores[id]
+		if score != nil && (len(score.Entry.RoutePolicies) > 0 || score.Entry.StateKey != "") {
+			if pending == nil {
+				pending = make(map[string]*ActivationScore)
 			}
+			pending[id] = score
 		}
-		keep := policy.MatchingEvidence(queryLower, candidates)
-		for id := range rejected {
-			if !keep[id] {
-				delete(scores, id)
-			}
-		}
+		delete(scores, id)
 	}
 	// One expansion family repeated in several fields is background when
 	// another visible note already connects it to the rest of the query.
@@ -344,7 +339,7 @@ func (s *Store) activateCandidatesLocked(queryLower string, queryTerms []string,
 			delete(scores, id)
 		}
 	}
-	if len(scores) == 0 {
+	if len(scores) == 0 && len(pending) == 0 {
 		return nil
 	}
 	if collectGraphSeeds {
@@ -358,6 +353,9 @@ func (s *Store) activateCandidatesLocked(queryLower string, queryTerms []string,
 		s.spreadActivationGraphLocked(scores, graphSeeds, now, opts, rejected)
 	}
 
+	if len(pending) > 0 {
+		restorePolicyEvidence(queryLower, scores, pending)
+	}
 	outLimit := len(scores)
 	if opts.Limit > 0 && opts.Limit < outLimit {
 		outLimit = opts.Limit
@@ -381,6 +379,33 @@ func (s *Store) activateCandidatesLocked(queryLower string, queryTerms []string,
 		out = append(out, *score)
 	}
 	return out
+}
+
+// Evaluate active, visible direct hits together with evidence reached by the
+// bounded walk. A pending hit reached independently retains its graph paths.
+func restorePolicyEvidence(query string, scores, pending map[string]*ActivationScore) {
+	var candidates []Entry
+	for id, score := range scores {
+		if pending[id] == nil && (len(score.Entry.RoutePolicies) > 0 || score.Entry.StateKey != "") {
+			candidates = append(candidates, score.Entry)
+		}
+	}
+	for _, score := range pending {
+		candidates = append(candidates, score.Entry)
+	}
+	for id := range policy.MatchingEvidence(query, candidates) {
+		direct := pending[id]
+		if direct == nil {
+			continue
+		}
+		if linked := scores[id]; linked != nil {
+			direct.Components.GraphBoost = linked.Components.GraphBoost
+			direct.Score += linked.Components.GraphBoost
+			direct.Paths = linked.Paths
+			direct.Excerpts = linked.Excerpts
+		}
+		scores[id] = direct
+	}
 }
 
 func sortActivationScores(scores []ActivationScore) {
